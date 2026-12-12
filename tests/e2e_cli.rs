@@ -164,8 +164,20 @@ fn wrap_unwrap_round_trip_emits_single_proxy_entry() {
     assert_eq!(generated["servers"].as_object().unwrap().len(), 2);
     let lockfile_path = generated["lockfile"]["path"].as_str().unwrap();
     assert!(lockfile_path.starts_with("mcp-lock-"), "{lockfile_path}");
-    assert!(!generated["taint"]["rules"].as_array().unwrap().is_empty());
-    assert_eq!(generated["taint"]["rules"][0]["action"], "deny");
+    // P0-1: generated policies must be usable for more than one call. No
+    // blanket private+egress labels and no self-triggering taint rule.
+    assert!(
+        generated["taint"]["rules"].as_array().unwrap().is_empty(),
+        "{generated}"
+    );
+    for server in generated["servers"].as_object().unwrap().values() {
+        let labels = server["labels"].as_array().unwrap();
+        assert!(
+            !(labels.iter().any(|label| label == "private")
+                && labels.iter().any(|label| label == "egress")),
+            "server taints itself on the first call: {server}"
+        );
+    }
 
     let output = Command::new(binary())
         .args(["unwrap", "--file", client.to_str().unwrap()])
@@ -195,6 +207,175 @@ fn wrap_unwrap_round_trip_emits_single_proxy_entry() {
         "second wrap failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn wrap_defaults_are_per_client_and_never_overwrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let config =
+        |name: &str, command: &str| serde_json::json!({"mcpServers": {name: {"command": command}}});
+    let a = dir.path().join("a.json");
+    let b = dir.path().join("b.json");
+    fs::write(&a, serde_json::to_vec_pretty(&config("a", "node")).unwrap()).unwrap();
+    fs::write(&b, serde_json::to_vec_pretty(&config("b", "node")).unwrap()).unwrap();
+
+    for path in [&a, &b] {
+        let output = Command::new(binary())
+            .args(["wrap", "--file", path.to_str().unwrap()])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "wrap failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let names = fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    let policies = names
+        .iter()
+        .filter(|name| name.starts_with("policy-file-") && name.ends_with(".yaml"))
+        .count();
+    let env_files = names
+        .iter()
+        .filter(|name| name.starts_with("policy-file-") && name.ends_with(".env.json"))
+        .count();
+    assert_eq!(policies, 2, "{names:?}");
+    assert_eq!(env_files, 2, "{names:?}");
+    let mut lock_paths = Vec::new();
+    for name in &names {
+        if name.starts_with("policy-file-") && name.ends_with(".yaml") {
+            let policy: Value =
+                serde_json::from_slice(&fs::read(dir.path().join(name)).unwrap()).unwrap();
+            lock_paths.push(policy["lockfile"]["path"].as_str().unwrap().to_owned());
+        }
+    }
+    lock_paths.sort();
+    lock_paths.dedup();
+    assert_eq!(lock_paths.len(), 2, "{lock_paths:?}");
+
+    // Same explicit --policy for a second client is refused, not silently
+    // overwritten; --force is the explicit escape hatch.
+    for path in [&a, &b] {
+        let output = Command::new(binary())
+            .args(["unwrap", "--file", path.to_str().unwrap()])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+    let output = Command::new(binary())
+        .args(["wrap", "--file", a.to_str().unwrap()])
+        .args(["--policy", "shared.yaml", "--env-file", "shared.env.json"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let output = Command::new(binary())
+        .args(["unwrap", "--file", a.to_str().unwrap()])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let refused = Command::new(binary())
+        .args(["wrap", "--file", b.to_str().unwrap()])
+        .args(["--policy", "shared.yaml", "--env-file", "shared.env.json"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("refusing to overwrite"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    let forced = Command::new(binary())
+        .args(["wrap", "--file", b.to_str().unwrap()])
+        .args(["--policy", "shared.yaml", "--env-file", "shared.env.json"])
+        .arg("--force")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        forced.status.success(),
+        "{}",
+        String::from_utf8_lossy(&forced.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn lock_init_follows_pagination() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  page2=0
+  case "$line" in *'"cursor":"page2"'*) page2=1;; esac
+  case "$line" in
+    *'"id":"mcp-policyproxy-init"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":"mcp-policyproxy-init","result":{}}'
+      ;;
+    *'"method":"tools/list"'*)
+      if [ "$page2" = 1 ]; then
+        printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"second\",\"inputSchema\":{\"type\":\"object\"}}]}}"
+      else
+        printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"first\",\"inputSchema\":{\"type\":\"object\"}}],\"nextCursor\":\"page2\"}}"
+      fi
+      ;;
+    *'"method":"prompts/list"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"prompts\":[]}}";;
+    *'"method":"resources/list"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"resources\":[]}}";;
+    *'"method":"resources/templates/list"'*) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"resourceTemplates\":[]}}";;
+  esac
+done
+"#;
+    let policy = serde_json::json!({
+        "version": 1,
+        "defaults": {"on_error": "deny"},
+        "lockfile": {"path": "./mcp-lock.json"},
+        "lazy_loading": {"mode": "off"},
+        "taint": {"rules": []},
+        "servers": {"page": {"transport": "stdio", "cmd": ["sh", "-c", script]}}
+    });
+    fs::write(
+        dir.path().join("policy.yaml"),
+        serde_json::to_vec_pretty(&policy).unwrap(),
+    )
+    .unwrap();
+    let output = Command::new(binary())
+        .args(["lock", "init", "--config", "policy.yaml"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let lockfile: Value =
+        serde_json::from_slice(&fs::read(dir.path().join("mcp-lock.json")).unwrap()).unwrap();
+    let tools = lockfile["tools"].as_object().unwrap();
+    assert!(tools.contains_key("page::first"), "{tools:?}");
+    assert!(tools.contains_key("page::second"), "{tools:?}");
+}
+
+#[test]
+fn missing_lockfile_error_points_at_lock_init() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("policy.yaml"), policy_yaml()).unwrap();
+    let output = Command::new(binary())
+        .args(["run", "--config", "policy.yaml"])
+        .current_dir(dir.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("lock init"), "{stderr}");
 }
 
 #[cfg(unix)]

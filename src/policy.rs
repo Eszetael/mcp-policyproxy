@@ -41,41 +41,127 @@ pub fn constraints_allow(server: &ServerConfig, tool: &str, arguments: &Value) -
 }
 
 /// Tripwire: reject any tool call whose decoded arguments reference the
-/// proxy's own config, lockfile, env_file or audit paths. Paths are
-/// canonicalized at startup and matched against normalized candidate
-/// components, the file name, the parent directory and de-globbed variants.
-pub fn self_protect(arguments: &Value, protected_paths: &[String]) -> bool {
-    fn scan(v: &Value, paths: &[String]) -> bool {
+/// proxy's own config, lockfile, env_file or audit paths.
+///
+/// File matches are exact after `~`/relative/`..`/symlink normalization, never
+/// substrings, so unrelated siblings such as `other/policy.yaml` stay usable.
+/// Directory matches cover the containing directory and its parent chain (a
+/// `move_file ~` would otherwise move the policy away). Directory checks run
+/// only for tool names that look destructive; reading/listing a directory must
+/// remain possible.
+pub fn self_protect(arguments: &Value, protected: &ProtectedPaths, tool: &str) -> bool {
+    fn scan(v: &Value, protected: &ProtectedPaths, check_dirs: bool) -> bool {
         match v {
-            Value::String(s) => candidate_hits(s, paths),
-            Value::Array(values) => values.iter().any(|v| scan(v, paths)),
-            Value::Object(map) => map
-                .iter()
-                .any(|(k, v)| candidate_hits(k, paths) || scan(v, paths)),
+            Value::String(s) => candidate_hits(s, protected, check_dirs),
+            Value::Array(values) => values.iter().any(|v| scan(v, protected, check_dirs)),
+            Value::Object(map) => map.iter().any(|(k, v)| {
+                candidate_hits(k, protected, check_dirs) || scan(v, protected, check_dirs)
+            }),
             _ => false,
         }
     }
-    scan(arguments, protected_paths)
-}
-
-fn candidate_hits(value: &str, paths: &[String]) -> bool {
-    if paths.is_empty() {
+    if protected.is_empty() {
         return false;
     }
+    scan(arguments, protected, tool_looks_destructive(tool))
+}
+
+fn tool_looks_destructive(tool: &str) -> bool {
+    let tool = tool.to_ascii_lowercase();
+    [
+        "move", "rename", "delete", "remove", "rmdir", "unlink", "trash",
+    ]
+    .iter()
+    .any(|token| tool.contains(token))
+}
+
+fn candidate_hits(value: &str, protected: &ProtectedPaths, check_dirs: bool) -> bool {
     decoded_candidates(value).into_iter().any(|candidate| {
-        let expanded = expand_home(&candidate);
-        let normalized = normalize_path(&expanded);
-        let deglobbed = normalized
-            .chars()
-            .filter(|c| !matches!(c, '*' | '?' | '[' | ']'))
-            .collect::<String>();
-        let lowered = normalized.to_lowercase();
-        let lowered_deglobbed = deglobbed.to_lowercase();
-        paths.iter().any(|path| {
-            let needle = path.to_lowercase();
-            !needle.is_empty() && (lowered.contains(&needle) || lowered_deglobbed.contains(&needle))
+        normalized_candidates(&candidate).iter().any(|candidate| {
+            if protected
+                .files
+                .iter()
+                .any(|path| same_path(candidate, path))
+            {
+                return true;
+            }
+            check_dirs
+                && protected
+                    .dirs
+                    .iter()
+                    .any(|dir| is_same_or_ancestor(candidate, dir))
         })
     })
+}
+
+fn same_path(candidate: &str, protected: &str) -> bool {
+    path_key(candidate) == path_key(protected)
+}
+
+fn path_key(value: &str) -> String {
+    let normalized = normalize_path(value);
+    let trimmed = normalized.trim_end_matches('/');
+    let key = if trimmed.is_empty() { "/" } else { trimmed };
+    if cfg!(windows) {
+        key.to_lowercase()
+    } else {
+        key.to_owned()
+    }
+}
+
+/// True when `candidate` is `dir` itself or one of its ancestors. Moving an
+/// ancestor moves the protected directory with it.
+fn is_same_or_ancestor(candidate: &str, dir: &str) -> bool {
+    let candidate = path_key(candidate);
+    let dir = path_key(dir);
+    if candidate == "/" {
+        return false;
+    }
+    candidate == dir || dir.starts_with(&format!("{candidate}/"))
+}
+
+/// Every normalized absolute form a call argument may denote: the raw path,
+/// its canonicalized (symlink-resolved) form and a lexically cleaned form.
+fn normalized_candidates(value: &str) -> Vec<String> {
+    let value = value.strip_prefix("file://").unwrap_or(value);
+    if value.is_empty() || value.starts_with("data:") {
+        return Vec::new();
+    }
+    let expanded = expand_home(value);
+    let path = PathBuf::from(&expanded);
+    let absolute = if path.is_absolute() {
+        path
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(path),
+            Err(_) => return Vec::new(),
+        }
+    };
+    let mut candidates = Vec::new();
+    if let Ok(canonical) = std::fs::canonicalize(&absolute) {
+        push_unique(
+            &mut candidates,
+            &normalize_path(&canonical.to_string_lossy()),
+        );
+    }
+    let lexical = lexical_normalize(&absolute);
+    push_unique(&mut candidates, &normalize_path(&lexical.to_string_lossy()));
+    candidates
+}
+
+fn lexical_normalize(path: &std::path::Path) -> PathBuf {
+    use std::path::Component;
+    let mut result = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                result.pop();
+            }
+            other => result.push(other.as_os_str()),
+        }
+    }
+    result
 }
 
 fn expand_home(value: &str) -> String {
@@ -107,11 +193,30 @@ fn normalize_path(value: &str) -> String {
     path
 }
 
-/// Build the canonical needles used by the self-protect tripwire: absolute
-/// path, a `~` form, the file name and the containing directory for every
-/// protected file.
-pub fn canonical_protected_paths(paths: &[String]) -> Vec<String> {
-    let mut needles = Vec::new();
+fn push_unique(values: &mut Vec<String>, value: &str) {
+    if !value.is_empty() && !values.iter().any(|existing| existing == value) {
+        values.push(value.to_owned());
+    }
+}
+
+/// Files and directories the self-protect tripwire must cover.
+#[derive(Debug, Clone, Default)]
+pub struct ProtectedPaths {
+    pub files: Vec<String>,
+    pub dirs: Vec<String>,
+}
+
+impl ProtectedPaths {
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.dirs.is_empty()
+    }
+}
+
+/// Build the canonical protected set. Every protected file is matched
+/// exactly; its parent directory and the parent-of-parent chain up to `$HOME`
+/// are move/rename/delete protected.
+pub fn canonical_protected_paths(paths: &[String]) -> ProtectedPaths {
+    let mut protected = ProtectedPaths::default();
     for raw in paths {
         if raw.is_empty() {
             continue;
@@ -119,90 +224,67 @@ pub fn canonical_protected_paths(paths: &[String]) -> Vec<String> {
         let expanded = expand_home(raw);
         let path = PathBuf::from(&expanded);
         let absolute = if path.is_absolute() {
-            path.clone()
+            path
         } else {
             std::env::current_dir()
                 .map(|cwd| cwd.join(&path))
                 .unwrap_or(path.clone())
         };
         let canonical = std::fs::canonicalize(&absolute).unwrap_or(absolute);
-        let text = canonical.to_string_lossy().to_string();
-        push_unique(&mut needles, &text);
-        if let Some(home) = std::env::var_os("HOME")
-            && let Ok(rest) = canonical.strip_prefix(&home)
-        {
-            push_unique(&mut needles, &format!("~/{}", rest.to_string_lossy()));
-        }
-        if let Some(name) = canonical.file_name().and_then(|v| v.to_str())
-            && name.len() >= 4
-        {
-            push_unique(&mut needles, name);
-        }
-        if let Some(parent) = canonical.parent() {
-            // Only treat a *dedicated* config directory as protected. Adding
-            // an arbitrary parent (a project root, $HOME or /tmp) would block
-            // every legitimate file read next to policy.yaml. A directory that
-            // merely carries the project name (e.g. a cloned repository) is
-            // not dedicated, so it must not be protected as a whole.
-            if is_dedicated_config_dir(parent) {
-                let parent = parent.to_string_lossy().to_string();
-                if parent.len() > 1 {
-                    push_unique(&mut needles, &parent);
-                }
+        let canonical = lexical_normalize(&canonical);
+        push_unique(
+            &mut protected.files,
+            &normalize_path(&canonical.to_string_lossy()),
+        );
+        let mut current = canonical.parent().map(std::path::Path::to_path_buf);
+        while let Some(dir) = current {
+            // Never protect a filesystem root: every path would be "inside".
+            if dir.parent().is_none() {
+                break;
             }
+            let text = normalize_path(&dir.to_string_lossy());
+            push_unique(&mut protected.dirs, &text);
+            if is_home_dir(&dir) {
+                break;
+            }
+            current = dir.parent().map(std::path::Path::to_path_buf);
         }
-        push_unique(&mut needles, &normalize_path(&expanded));
     }
-    needles
+    protected
 }
 
-fn push_unique(needles: &mut Vec<String>, value: &str) {
-    if !value.is_empty() && !needles.iter().any(|existing| existing == value) {
-        needles.push(value.to_owned());
-    }
+fn is_home_dir(path: &std::path::Path) -> bool {
+    std::env::var_os("HOME").is_some_and(|home| {
+        let home = lexical_normalize(&PathBuf::from(home));
+        lexical_normalize(path) == home
+    })
 }
 
-/// A directory is a *dedicated* config directory only when it is the
-/// per-application config folder `.../mcp-policyproxy` directly below a
-/// platform config base (`.config`, macOS `Application Support` or
-/// `%APPDATA%`). Any other directory that happens to be named
-/// `mcp-policyproxy` (a source checkout, for example) is not protected as a
-/// whole, because that would block legitimate reads of unrelated files.
-fn is_dedicated_config_dir(parent: &std::path::Path) -> bool {
-    if parent.file_name().and_then(|value| value.to_str()) != Some("mcp-policyproxy") {
-        return false;
-    }
-    let base_name = parent
-        .parent()
-        .and_then(|base| base.file_name())
-        .and_then(|value| value.to_str());
-    base_name == Some(".config") || platform_config_dir(parent)
-}
-
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-fn platform_config_dir(parent: &std::path::Path) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        let base_name = parent
-            .parent()
-            .and_then(|base| base.file_name())
-            .and_then(|value| value.to_str());
-        if base_name == Some("Application Support") {
-            return true;
+/// Client configuration files that commonly contain plaintext tokens. They
+/// and their `.bak` siblings are always protected, even for hand-written
+/// policies.
+pub fn default_client_protected_paths() -> Vec<String> {
+    let mut paths = Vec::new();
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        for relative in [".claude.json", ".claude/settings.json", ".cursor/mcp.json"] {
+            paths.push(home.join(relative));
         }
+        #[cfg(target_os = "macos")]
+        paths.push(home.join("Library/Application Support/Claude/claude_desktop_config.json"));
+        #[cfg(all(unix, not(target_os = "macos")))]
+        paths.push(home.join(".config/Claude/claude_desktop_config.json"));
     }
     #[cfg(target_os = "windows")]
-    if let Some(appdata) = std::env::var_os("APPDATA")
-        && parent == std::path::Path::new(&appdata).join("mcp-policyproxy")
-    {
-        return true;
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        paths.push(PathBuf::from(appdata).join("Claude/claude_desktop_config.json"));
     }
-    false
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn platform_config_dir(_parent: &std::path::Path) -> bool {
-    false
+    let mut protected = Vec::new();
+    for path in paths {
+        protected.push(path.to_string_lossy().into_owned());
+        protected.push(format!("{}.bak", path.to_string_lossy()));
+    }
+    protected
 }
 
 /// Candidate strings evaluated by policy checks: the raw value, its NFKC
@@ -263,51 +345,125 @@ pub fn record_response_taint(session: &mut Session, labels: &[String], fingerpri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
+    use serde_json::json;
+
+    fn fixture(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "mcp-policyproxy-protect-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("other")).unwrap();
+        root
+    }
 
     #[test]
-    fn dedicated_dir_heuristic_ignores_a_project_checkout() {
-        let root =
-            std::env::temp_dir().join(format!("mcp-policyproxy-dedicated-{}", std::process::id()));
-        let project = root.join("mcp-policyproxy");
-        let config_dir = root.join(".config").join("mcp-policyproxy");
-        std::fs::create_dir_all(&project).unwrap();
-        std::fs::create_dir_all(&config_dir).unwrap();
-        let canonical_project = std::fs::canonicalize(&project).unwrap();
-        let canonical_config = std::fs::canonicalize(&config_dir).unwrap();
+    fn protected_files_match_exactly_and_siblings_stay_allowed() {
+        let root = fixture("exact");
+        let policy = root.join("policy.yaml");
+        std::fs::write(&policy, b"version: 1").unwrap();
+        let other_policy = root.join("other/policy.yaml");
+        let other_audit = root.join("other/audit.jsonl");
+        let other_secrets = root.join("other/secrets.json.example");
+        for path in [&other_policy, &other_audit, &other_secrets] {
+            std::fs::write(path, b"x").unwrap();
+        }
+        let protected = canonical_protected_paths(&[policy.to_string_lossy().into_owned()]);
 
-        assert!(!is_dedicated_config_dir(&canonical_project));
-        assert!(!is_dedicated_config_dir(Path::new("/tmp/mcp-policyproxy")));
-        assert!(is_dedicated_config_dir(&canonical_config));
-
-        // A project checkout named `mcp-policyproxy` must protect its own
-        // policy.yaml, but not every file below the checkout directory.
-        let policy_path = canonical_project.join("policy.yaml");
-        let needles = canonical_protected_paths(&[policy_path.to_string_lossy().into_owned()]);
-        assert!(
-            needles
-                .iter()
-                .any(|needle| needle == &policy_path.to_string_lossy())
-        );
-        assert!(
-            !needles
-                .iter()
-                .any(|needle| needle == &canonical_project.to_string_lossy()),
-            "project directory must not be a protected needle: {needles:?}"
-        );
-
-        // A dedicated config directory keeps whole-directory protection.
-        let needles = canonical_protected_paths(&[config_dir
-            .join("policy.yaml")
-            .to_string_lossy()
-            .into_owned()]);
-        assert!(
-            needles
-                .iter()
-                .any(|needle| needle == &canonical_config.to_string_lossy()),
-            "dedicated config directory must be protected: {needles:?}"
-        );
+        assert!(self_protect(
+            &json!({"path": policy}),
+            &protected,
+            "read_file"
+        ));
+        for sibling in [&other_policy, &other_audit, &other_secrets] {
+            assert!(
+                !self_protect(&json!({"path": sibling}), &protected, "read_file"),
+                "sibling must stay readable: {}",
+                sibling.display()
+            );
+        }
+        // Nested JSON and object keys are scanned too.
+        assert!(self_protect(
+            &json!({"outer": {"path": policy}}),
+            &protected,
+            "read_file"
+        ));
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn directory_moves_are_denied_but_directory_reads_are_allowed() {
+        let root = fixture("dirs");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let policy = project.join("policy.yaml");
+        std::fs::write(&policy, b"version: 1").unwrap();
+        let protected = canonical_protected_paths(&[policy.to_string_lossy().into_owned()]);
+
+        // Moving the policy directory would take policy, lockfile and secrets
+        // with it, and so would moving any ancestor.
+        assert!(self_protect(
+            &json!({"source": project, "destination": root.join("moved")}),
+            &protected,
+            "move_file"
+        ));
+        assert!(self_protect(
+            &json!({"source": root, "destination": "/tmp/away"}),
+            &protected,
+            "rename"
+        ));
+        // Listing the same directory is not a move and stays possible.
+        assert!(!self_protect(
+            &json!({"path": project}),
+            &protected,
+            "list_directory"
+        ));
+        assert!(!self_protect(
+            &json!({"path": project.join("notes.txt")}),
+            &protected,
+            "read_text_file"
+        ));
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_to_protected_files_are_resolved() {
+        let root = fixture("symlink");
+        let policy = root.join("policy.yaml");
+        std::fs::write(&policy, b"version: 1").unwrap();
+        let innocent = root.join("innocent.txt");
+        std::os::unix::fs::symlink(&policy, &innocent).unwrap();
+        let protected = canonical_protected_paths(&[policy.to_string_lossy().into_owned()]);
+        assert!(self_protect(
+            &json!({"path": innocent}),
+            &protected,
+            "read_text_file"
+        ));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn client_config_files_and_backups_are_part_of_the_default_set() {
+        let paths = default_client_protected_paths();
+        if std::env::var_os("HOME").is_some() {
+            assert!(paths.iter().any(|path| path.ends_with(".claude.json")));
+            assert!(paths.iter().any(|path| path.ends_with(".claude.json.bak")));
+            assert!(paths.iter().any(|path| path.ends_with(".cursor/mcp.json")));
+            let protected = canonical_protected_paths(&paths);
+            for target in ["~/.claude.json", "~/.claude.json.bak", "~/.cursor/mcp.json"] {
+                assert!(
+                    self_protect(&json!({"path": target}), &protected, "read_file"),
+                    "{target} is not protected"
+                );
+            }
+            assert!(!self_protect(
+                &json!({"path": "~/notes.txt"}),
+                &protected,
+                "read_file"
+            ));
+        }
     }
 }

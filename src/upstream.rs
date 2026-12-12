@@ -164,14 +164,13 @@ impl UpstreamManager {
         if config.transport != "stdio" {
             return Err("unsupported upstream transport".into());
         }
-        let permitted = {
+        let (permitted, half_open_probe) = {
             let mut breakers = self.stdio_breakers.lock().await;
-            breakers
-                .entry(server.to_owned())
-                .or_insert_with(|| {
-                    crate::bridge::CircuitBreaker::new(self.breaker_failures, self.breaker_cooldown)
-                })
-                .permit()
+            let breaker = breakers.entry(server.to_owned()).or_insert_with(|| {
+                crate::bridge::CircuitBreaker::new(self.breaker_failures, self.breaker_cooldown)
+            });
+            let probe = matches!(breaker.state(), crate::bridge::CircuitState::HalfOpen);
+            (breaker.permit(), probe)
         };
         if !permitted {
             return Err("stdio circuit breaker is open".into());
@@ -201,11 +200,67 @@ impl UpstreamManager {
         let breaker = breakers.entry(server.to_owned()).or_insert_with(|| {
             crate::bridge::CircuitBreaker::new(self.breaker_failures, self.breaker_cooldown)
         });
+        // Only a successful tool call proves the transport healthy again.
+        // `tools/list`/`prompts/list` refreshes must not silently reset the
+        // failure streak after a crashing call.
         match &result {
-            Ok(_) => breaker.success(),
+            Ok(_) if method == "tools/call" || half_open_probe => breaker.success(),
+            Ok(_) => {}
             Err(_) => breaker.transport_failure(),
         }
         result
+    }
+
+    /// Fetch every page of a paginated MCP list method. MCP servers expose
+    /// `nextCursor` on `tools/list`, `prompts/list`, `resources/list` and
+    /// `resources/templates/list`; page 2+ must not disappear behind a
+    /// lockfile that only pinned page 1.
+    pub async fn list_all(
+        &self,
+        server: &str,
+        config: &ServerConfig,
+        method: &str,
+        result_key: &str,
+    ) -> Result<Vec<Value>, String> {
+        const MAX_PAGES: usize = 100;
+        let mut items = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_PAGES {
+            let params = cursor
+                .as_ref()
+                .map(|cursor| serde_json::json!({"cursor":cursor}))
+                .unwrap_or_else(|| serde_json::json!({}));
+            let response = self
+                .call(server, config, method, params, Value::Null)
+                .await?;
+            if let Some(error) = response.get("error") {
+                return Err(format!(
+                    "upstream {server} {method} error {}: {}",
+                    error.get("code").and_then(Value::as_i64).unwrap_or(0),
+                    error
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown error")
+                ));
+            }
+            let result = response
+                .get("result")
+                .ok_or_else(|| format!("upstream {server} {method} returned no result"))?;
+            if let Some(page) = result.get(result_key).and_then(Value::as_array) {
+                items.extend(page.iter().cloned());
+            }
+            cursor = result
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .filter(|cursor| !cursor.is_empty())
+                .map(str::to_owned);
+            if cursor.is_none() {
+                return Ok(items);
+            }
+        }
+        Err(format!(
+            "upstream {server} {method} pagination exceeded {MAX_PAGES} pages"
+        ))
     }
 
     async fn evict_stdio(&self, server: &str) {
@@ -323,9 +378,28 @@ impl UpstreamManager {
             .cmd
             .split_first()
             .ok_or("stdio server has no command")?;
-        let mut command = tokio::process::Command::new(program);
+        let env_file = config
+            .env_file
+            .as_ref()
+            .map(|path| expand_home(path))
+            .map(std::fs::read_to_string)
+            .transpose()
+            .map_err(|e| format!("read server env_file: {e}"))?;
+        let file_vars: HashMap<String, String> = match env_file {
+            Some(contents) => serde_json::from_str::<HashMap<String, String>>(&contents)
+                .map_err(|e| format!("parse env_file JSON: {e}"))?,
+            None => HashMap::new(),
+        };
+        // `${VAR}`/`${VAR:-default}` must keep working after `wrap` moved a
+        // literal value into the generated env file, and in command args too.
+        let program = resolve_env(program, &file_vars)?;
+        let mut command = tokio::process::Command::new(&program);
         command
-            .args(args)
+            .args(
+                args.iter()
+                    .map(|arg| resolve_env(arg, &file_vars))
+                    .collect::<Result<Vec<_>, _>>()?,
+            )
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
@@ -339,18 +413,6 @@ impl UpstreamManager {
                 command.env(&key, &value);
             }
         }
-        let env_file = config
-            .env_file
-            .as_ref()
-            .map(|path| expand_home(path))
-            .map(std::fs::read_to_string)
-            .transpose()
-            .map_err(|e| format!("read server env_file: {e}"))?;
-        let file_vars: HashMap<String, String> = match env_file {
-            Some(contents) => serde_json::from_str::<HashMap<String, String>>(&contents)
-                .map_err(|e| format!("parse env_file JSON: {e}"))?,
-            None => HashMap::new(),
-        };
         for (key, value) in &config.env {
             command.env(key, resolve_env(value, &file_vars)?);
         }
@@ -402,31 +464,59 @@ impl UpstreamManager {
         params: Value,
         id: Value,
     ) -> Result<Value, String> {
-        let permitted = {
+        let (permitted, half_open_probe) = {
             let mut breakers = self.http_breakers.lock().await;
-            breakers
-                .entry(server.to_owned())
-                .or_insert_with(|| {
-                    crate::bridge::CircuitBreaker::new(self.breaker_failures, self.breaker_cooldown)
-                })
-                .permit()
+            let breaker = breakers.entry(server.to_owned()).or_insert_with(|| {
+                crate::bridge::CircuitBreaker::new(self.breaker_failures, self.breaker_cooldown)
+            });
+            let probe = matches!(breaker.state(), crate::bridge::CircuitState::HalfOpen);
+            (breaker.permit(), probe)
         };
         if !permitted {
             return Err("HTTP circuit breaker is open".into());
         }
-        let result = self
-            .call_http_inner(server, config, method, params, id)
+        let mut result = self
+            .call_http_inner(server, config, method, params.clone(), id.clone())
             .await;
+        if result
+            .as_ref()
+            .is_err_and(|error| crate::transport::http::is_session_expired(error))
+        {
+            // The upstream restarted or expired our Mcp-Session-Id. Throw away
+            // the cached protocol/session and re-initialize once, then retry
+            // the original call.
+            tracing::warn!(
+                server,
+                "HTTP session lost; re-initializing and retrying once"
+            );
+            self.reset_http_session(server).await;
+            result = self
+                .call_http_inner(server, config, method, params, id)
+                .await;
+        }
         let mut breakers = self.http_breakers.lock().await;
         let breaker = breakers.entry(server.to_owned()).or_insert_with(|| {
             crate::bridge::CircuitBreaker::new(self.breaker_failures, self.breaker_cooldown)
         });
+        // Only a successful tool call proves the transport healthy again.
+        // 4xx responses are configuration/authentication errors, not transport
+        // failures, and must neither open nor reset the breaker.
         match &result {
-            Ok(_) => breaker.success(),
-            Err(error) if error.starts_with("upstream HTTP 4") => breaker.success(),
+            Ok(_) if method == "tools/call" || half_open_probe => breaker.success(),
+            Ok(_) => {}
+            Err(error) if is_http_client_error(error) => {}
             Err(_) => breaker.transport_failure(),
         }
         result
+    }
+
+    async fn reset_http_session(&self, server: &str) {
+        self.http_protocol.lock().await.remove(server);
+        self.server_instructions.lock().await.remove(server);
+        let transport = self.http.lock().await.get(server).cloned();
+        if let Some(transport) = transport {
+            transport.lock().await.clear_session();
+        }
     }
 
     async fn call_http_inner(
@@ -738,7 +828,25 @@ async fn discover_2026(client: &mut HttpTransport, timeout: Duration) -> Result<
     ))
 }
 
+fn is_http_client_error(error: &str) -> bool {
+    error.starts_with("upstream HTTP 4")
+}
+
+/// Expand `${NAME}`, `${NAME:-default}` and `${NAME-default}` recursively.
+/// Lookup order is the server's env file first, then the proxy environment.
+/// Cycles and runaway expansion fail closed.
 fn resolve_env(value: &str, file_vars: &HashMap<String, String>) -> Result<String, String> {
+    resolve_env_depth(value, file_vars, 0)
+}
+
+fn resolve_env_depth(
+    value: &str,
+    file_vars: &HashMap<String, String>,
+    depth: usize,
+) -> Result<String, String> {
+    if depth > 8 {
+        return Err("environment variable expansion nested too deeply".into());
+    }
     let mut resolved = String::new();
     let mut rest = value;
     while let Some(start) = rest.find("${") {
@@ -747,13 +855,27 @@ fn resolve_env(value: &str, file_vars: &HashMap<String, String>) -> Result<Strin
         let end = suffix
             .find('}')
             .ok_or("unterminated environment variable reference")?;
-        let name = &suffix[..end];
-        let value = file_vars
+        let expression = &suffix[..end];
+        let (name, default) = if let Some((name, default)) = expression.split_once(":-") {
+            (name, Some(default))
+        } else if let Some((name, default)) = expression.split_once('-') {
+            (name, Some(default))
+        } else {
+            (expression, None)
+        };
+        let name = name.trim();
+        let found = file_vars
             .get(name)
             .cloned()
-            .or_else(|| std::env::var(name).ok())
-            .ok_or_else(|| format!("unresolved environment variable {name}"))?;
-        resolved.push_str(&value);
+            .or_else(|| std::env::var(name).ok());
+        let replacement = match found {
+            Some(found) if !found.is_empty() => resolve_env_depth(&found, file_vars, depth + 1)?,
+            _ => match default {
+                Some(default) => resolve_env_depth(default, file_vars, depth + 1)?,
+                None => return Err(format!("unresolved environment variable {name}")),
+            },
+        };
+        resolved.push_str(&replacement);
         rest = &suffix[end + 1..];
     }
     resolved.push_str(rest);
@@ -777,4 +899,32 @@ fn load_env_file(config: &ServerConfig) -> Result<HashMap<String, String>, Strin
     let contents = std::fs::read_to_string(expand_home(path))
         .map_err(|e| format!("read server env_file: {e}"))?;
     serde_json::from_str(&contents).map_err(|e| format!("parse env_file JSON: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_expansion_resolves_file_values_recursively_and_defaults() {
+        let mut vars = HashMap::new();
+        vars.insert("FILE_VAR".to_string(), "file-value".to_string());
+        vars.insert("NESTED".to_string(), "${FILE_VAR}-nested".to_string());
+        assert_eq!(resolve_env("${FILE_VAR}", &vars).unwrap(), "file-value");
+        assert_eq!(
+            resolve_env("${NESTED:-fallback}", &vars).unwrap(),
+            "file-value-nested"
+        );
+        assert_eq!(
+            resolve_env("${MISSING:-fallback}", &vars).unwrap(),
+            "fallback"
+        );
+        assert_eq!(resolve_env("plain", &vars).unwrap(), "plain");
+        assert!(resolve_env("${MISSING}", &vars).is_err());
+        vars.insert("EMPTY".to_string(), String::new());
+        assert_eq!(
+            resolve_env("${EMPTY:-fallback}", &vars).unwrap(),
+            "fallback"
+        );
+    }
 }

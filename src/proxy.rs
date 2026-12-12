@@ -20,27 +20,39 @@ pub struct Proxy {
     pub session: Arc<Mutex<Session>>,
     pub dlp: Dlp,
     pub audit: AuditLog,
-    /// Canonical self-protect needles (absolute path, `~` form, file name and
-    /// containing directory for every protected file).
-    pub protected_paths: Vec<String>,
+    /// Exact protected files and move-protected directories for self-protect.
+    pub protected: policy::ProtectedPaths,
     pub client_rpc: Option<Arc<crate::client::ClientRpc>>,
     surface_signatures: Mutex<HashMap<String, String>>,
 }
 
 impl Proxy {
     pub fn new(config: Config, lockfile: Lockfile, config_path: PathBuf) -> Self {
-        let lock_path = config.lockfile.path.to_string_lossy().to_string();
-        let audit_path = config_path
+        let base = config_path
             .parent()
             .unwrap_or_else(|| std::path::Path::new("."))
-            .join("audit.jsonl")
-            .to_string_lossy()
-            .to_string();
+            .to_path_buf();
+        let lock_path = if config.lockfile.path.is_relative() {
+            base.join(&config.lockfile.path)
+        } else {
+            config.lockfile.path.clone()
+        }
+        .to_string_lossy()
+        .to_string();
+        let audit_path = base.join("audit.jsonl").to_string_lossy().to_string();
         let env_paths: Vec<String> = config
             .servers
             .values()
             .filter_map(|s| s.env_file.as_ref())
-            .map(|p| p.to_string_lossy().to_string())
+            .map(|p| {
+                if p.is_relative() {
+                    base.join(p)
+                } else {
+                    p.clone()
+                }
+                .to_string_lossy()
+                .into_owned()
+            })
             .collect();
         let dlp = Dlp::new(config.dlp.max_scan_bytes, config.dlp.detectors.clone());
         let mut upstreams = UpstreamManager::with_options(
@@ -51,11 +63,19 @@ impl Proxy {
         );
         upstreams.set_max_frame_bytes(config.defaults.max_frame_bytes);
         let upstreams = Arc::new(upstreams);
-        let raw_protected: Vec<String> = std::iter::once(config_path.to_string_lossy().to_string())
-            .chain(std::iter::once(lock_path))
-            .chain(std::iter::once(audit_path.clone()))
-            .chain(env_paths)
-            .collect();
+        let mut raw_protected: Vec<String> =
+            std::iter::once(config_path.to_string_lossy().to_string())
+                .chain(std::iter::once(lock_path))
+                .chain(std::iter::once(audit_path.clone()))
+                .chain(env_paths)
+                .collect();
+        raw_protected.extend(
+            config
+                .protected_paths
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned()),
+        );
+        raw_protected.extend(policy::default_client_protected_paths());
         Self {
             config: Arc::new(config),
             lockfile: Arc::new(lockfile),
@@ -63,7 +83,7 @@ impl Proxy {
             session: Arc::new(Mutex::new(Session::default())),
             dlp,
             audit: AuditLog::new(audit_path.clone()),
-            protected_paths: policy::canonical_protected_paths(&raw_protected),
+            protected: policy::canonical_protected_paths(&raw_protected),
             client_rpc: None,
             surface_signatures: Mutex::new(HashMap::new()),
         }
@@ -97,6 +117,11 @@ impl Proxy {
                 &mut previous_surfaces,
             )
             .await;
+        // JSON-RPC notifications never get a response. Unknown client
+        // notifications are ignored instead of producing `id: null` errors.
+        if method.starts_with("notifications/") {
+            return outgoing;
+        }
         let response = match method {
             "initialize" => Some(protocol::result_response(
                 id,
@@ -155,15 +180,18 @@ impl Proxy {
     }
 
     async fn list_tools(&self, internal: bool) -> Value {
-        let mut tools = Vec::new();
+        let mut tools: Vec<Value> = Vec::new();
         for (server, config) in &self.config.servers {
-            let result = self
+            let catalog = match self
                 .upstreams
-                .call(server, config, "tools/list", json!({}), json!(1))
-                .await;
-            let Ok(response) = result else {
-                tracing::warn!(server, "tools/list failed closed");
-                continue;
+                .list_all(server, config, "tools/list", "tools")
+                .await
+            {
+                Ok(tools) => tools,
+                Err(error) => {
+                    tracing::warn!(server, error = %error, "tools/list failed closed");
+                    continue;
+                }
             };
             if !self.instructions_match(server).await {
                 tracing::warn!(server, "server quarantined by instructions lock mismatch");
@@ -175,10 +203,7 @@ impl Proxy {
                 );
                 continue;
             }
-            let Some(items) = response.pointer("/result/tools").and_then(Value::as_array) else {
-                continue;
-            };
-            for tool in items {
+            for tool in &catalog {
                 let Some(name) = tool.get("name").and_then(Value::as_str) else {
                     continue;
                 };
@@ -316,6 +341,46 @@ impl Proxy {
             .verify_surface(server, "instructions", &instructions)
     }
 
+    /// Fetch all pages of a metadata surface and verify the merged result
+    /// against the lockfile. Returns `None` when the server is unavailable,
+    /// its instructions drifted, or the surface is not the pinned one.
+    async fn verified_surface_items(
+        &self,
+        server: &str,
+        config: &ServerConfig,
+        method: &str,
+        result_key: &str,
+    ) -> Option<Vec<Value>> {
+        let items = match self
+            .upstreams
+            .list_all(server, config, method, result_key)
+            .await
+        {
+            Ok(items) => items,
+            Err(error) => {
+                tracing::warn!(server, method, error = %error, "metadata list failed closed");
+                return None;
+            }
+        };
+        if !self.instructions_match(server).await {
+            return None;
+        }
+        if !self
+            .lockfile
+            .verify_surface(server, method, &json!({result_key: items}))
+        {
+            tracing::warn!(server, method, "metadata surface quarantined by lockfile");
+            self.audit_denied(
+                "quarantine",
+                Some(server),
+                None,
+                &format!("{method} surface changed"),
+            );
+            return None;
+        }
+        Some(items)
+    }
+
     async fn set_surface_signature(&self, surface: &str, value: &Value) -> Option<String> {
         let signature = crate::lockfile::hash_value(value).unwrap_or_default();
         self.surface_signatures
@@ -337,32 +402,13 @@ impl Proxy {
         };
         let mut values = Vec::new();
         for (server, config) in &self.config.servers {
-            let Ok(response) = self
-                .upstreams
-                .call(server, config, method, json!({}), json!(1))
+            let Some(items) = self
+                .verified_surface_items(server, config, method, result_key)
                 .await
             else {
                 continue;
             };
-            if !self.instructions_match(server).await {
-                continue;
-            }
-            let Some(result) = response.get("result") else {
-                continue;
-            };
-            if !self.lockfile.verify_surface(server, key, result) {
-                tracing::warn!(server, method, "metadata surface quarantined by lockfile");
-                self.audit_denied(
-                    "quarantine",
-                    Some(server),
-                    None,
-                    &format!("{method} surface changed"),
-                );
-                continue;
-            }
-            if let Some(items) = result.get(result_key).and_then(Value::as_array) {
-                values.extend(items.iter().cloned());
-            }
+            values.extend(items);
         }
         let exposed = json!({result_key: values});
         let _ = self.set_surface_signature(key, &exposed).await;
@@ -435,7 +481,7 @@ impl Proxy {
         let final_params = outbound.value;
         // Check exactly the bytes that will be forwarded, after any DLP
         // normalization/redaction (prevents check-then-transform bypasses).
-        if policy::self_protect(&final_params, &self.protected_paths) {
+        if policy::self_protect(&final_params, &self.protected, tool) {
             self.audit_denied(
                 "call",
                 Some(server),
@@ -475,39 +521,51 @@ impl Proxy {
     }
 
     async fn read_surface(&self, id: Value, method: &str, params: &Value) -> Value {
-        let (list_method, name_field, list_key) = if method == "prompts/get" {
-            ("prompts/list", "name", "prompts")
+        let name_field = if method == "prompts/get" {
+            "name"
         } else {
-            ("resources/list", "uri", "resources")
+            "uri"
         };
         let Some(name) = params.get(name_field).and_then(Value::as_str) else {
             return protocol::error_response(id, -32602, "surface identifier required");
         };
         for (server, config) in &self.config.servers {
-            let Ok(list_response) = self
-                .upstreams
-                .call(server, config, list_method, json!({}), json!(1))
-                .await
-            else {
-                continue;
+            let found = if method == "prompts/get" {
+                self.verified_surface_items(server, config, "prompts/list", "prompts")
+                    .await
+                    .is_some_and(|items| {
+                        items
+                            .iter()
+                            .any(|item| item.get("name").and_then(Value::as_str) == Some(name))
+                    })
+            } else {
+                // A concrete URI may be served either by a listed resource or
+                // by one of the pinned resource templates.
+                let exact = self
+                    .verified_surface_items(server, config, "resources/list", "resources")
+                    .await
+                    .is_some_and(|items| {
+                        items
+                            .iter()
+                            .any(|item| item.get("uri").and_then(Value::as_str) == Some(name))
+                    });
+                exact
+                    || self
+                        .verified_surface_items(
+                            server,
+                            config,
+                            "resources/templates/list",
+                            "resourceTemplates",
+                        )
+                        .await
+                        .is_some_and(|items| {
+                            items.iter().any(|item| {
+                                item.get("uriTemplate").and_then(Value::as_str).is_some_and(
+                                    |template| crate::bridge::uri_template_matches(template, name),
+                                )
+                            })
+                        })
             };
-            if !self.instructions_match(server).await {
-                continue;
-            }
-            let Some(metadata) = list_response.get("result") else {
-                continue;
-            };
-            if !self.lockfile.verify_surface(server, list_method, metadata) {
-                continue;
-            }
-            let found = metadata
-                .get(list_key)
-                .and_then(Value::as_array)
-                .is_some_and(|items| {
-                    items
-                        .iter()
-                        .any(|item| item.get(name_field).and_then(Value::as_str) == Some(name))
-                });
             if !found {
                 continue;
             }
@@ -572,16 +630,34 @@ impl Proxy {
             }
             let mut response = response;
             response[payload_key] = scan.value;
+            let is_error = payload_key == "error";
+            let detail = if is_error {
+                response
+                    .get("error")
+                    .map(|error| {
+                        format!(
+                            "{name}: upstream error {}: {}",
+                            error.get("code").and_then(Value::as_i64).unwrap_or(0),
+                            error
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("unknown error")
+                        )
+                    })
+                    .or_else(|| Some(name.to_owned()))
+            } else {
+                Some(name.to_owned())
+            };
             let _ = self.audit.append(AuditEvent {
                 timestamp: 0,
                 action: "read".into(),
                 server: Some(server.into()),
                 tool: Some(method.into()),
-                outcome: "allowed".into(),
+                outcome: if is_error { "error" } else { "allowed" }.into(),
                 redactions: scan.redactions,
                 context_saved_tokens: 0,
                 overhead_tokens: 0,
-                detail: Some(name.to_owned()),
+                detail,
             });
             return response;
         }
@@ -798,7 +874,7 @@ impl Proxy {
                         "required":["approved"]
                     }
                 }),
-                std::time::Duration::from_millis(self.config.defaults.call_timeout_ms),
+                std::time::Duration::from_millis(self.config.defaults.elicitation_timeout_ms),
             )
             .await;
         is_approved(result.as_ref())
@@ -815,28 +891,41 @@ impl Proxy {
             self.audit_denied("call", Some(server), Some(tool), "unknown server denied");
             return protocol::error_response(id, -32001, "unknown server denied");
         };
-        let catalog = self
+        let catalog = match self
             .upstreams
-            .call(server, config, "tools/list", json!({}), json!(1))
+            .list_all(server, config, "tools/list", "tools")
             .await
-            .ok()
-            .and_then(|response| {
-                response
-                    .pointer("/result/tools")
-                    .and_then(Value::as_array)
-                    .and_then(|tools| {
-                        tools
-                            .iter()
-                            .find(|candidate| {
-                                candidate.get("name").and_then(Value::as_str) == Some(tool)
-                            })
-                            .cloned()
-                    })
-            });
+        {
+            Ok(tools) => tools
+                .into_iter()
+                .find(|candidate| candidate.get("name").and_then(Value::as_str) == Some(tool)),
+            Err(error) => {
+                self.audit_denied(
+                    "call",
+                    Some(server),
+                    Some(tool),
+                    "upstream tool catalog unavailable",
+                );
+                tracing::warn!(server, tool, error = %error, "tools/list failed before call");
+                return protocol::error_response(id, -32001, "upstream unavailable");
+            }
+        };
+        if !self.instructions_match(server).await {
+            self.audit_denied(
+                "call",
+                Some(server),
+                Some(tool),
+                "server instructions changed in enforced lockfile",
+            );
+            return protocol::error_response(
+                id,
+                -32001,
+                "server instructions changed in enforced lockfile",
+            );
+        }
         let lock_verified = catalog
             .as_ref()
-            .is_some_and(|pinned| self.lockfile.verify_tool(server, pinned).is_ok())
-            && self.instructions_match(server).await;
+            .is_some_and(|pinned| self.lockfile.verify_tool(server, pinned).is_ok());
         let annotations_read_only = self.lockfile.tool_is_read_only(server, tool);
         if !lock_verified {
             self.audit_denied(
@@ -848,7 +937,7 @@ impl Proxy {
             return protocol::error_response(
                 id,
                 -32001,
-                "tool missing or changed in enforced lockfile",
+                "tool missing or changed in enforced lockfile; run `mcp-policyproxy lock init --config <policy>` after reviewing the server",
             );
         }
         if !policy::allowed(config, tool, annotations_read_only) {
@@ -955,21 +1044,40 @@ impl Proxy {
                         .secret_fingerprints
                         .extend(inbound.fingerprints.iter().cloned());
                 }
+                let is_error = response.get("result").is_none();
+                let detail = if is_error {
+                    response.get("error").map(|error| {
+                        format!(
+                            "upstream error {}: {}",
+                            error.get("code").and_then(Value::as_i64).unwrap_or(0),
+                            error
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("unknown error")
+                        )
+                    })
+                } else {
+                    None
+                };
                 let _ = self.audit.append(AuditEvent {
                     timestamp: 0,
                     action: "call".into(),
                     server: Some(server.into()),
                     tool: Some(tool.into()),
-                    outcome: "allowed".into(),
+                    outcome: if is_error { "error" } else { "allowed" }.into(),
                     redactions: outbound_redactions + inbound.redactions,
                     context_saved_tokens: 0,
                     overhead_tokens: 0,
-                    detail: None,
+                    detail,
                 });
-                if response.get("result").is_some() {
-                    protocol::result_response(id, inbound.value)
+                if is_error {
+                    // Preserve the upstream JSON-RPC code and message instead
+                    // of flattening every failure to -32000.
+                    let mut response = response;
+                    response["error"] = inbound.value;
+                    response
                 } else {
-                    protocol::error_response(id, -32000, "upstream JSON-RPC error")
+                    protocol::result_response(id, inbound.value)
                 }
             }
             Err(error) => {
@@ -983,16 +1091,15 @@ impl Proxy {
     async fn search_index(&self) -> Vec<SearchTool> {
         let mut result = Vec::new();
         for (server, config) in &self.config.servers {
-            if let Ok(response) = self
+            if let Ok(tools) = self
                 .upstreams
-                .call(server, config, "tools/list", json!({}), json!(1))
+                .list_all(server, config, "tools/list", "tools")
                 .await
-                && let Some(tools) = response.pointer("/result/tools").and_then(Value::as_array)
             {
                 if !self.instructions_match(server).await {
                     continue;
                 }
-                for tool in tools {
+                for tool in &tools {
                     let Some(name) = tool.get("name").and_then(Value::as_str) else {
                         continue;
                     };

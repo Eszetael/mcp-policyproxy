@@ -215,6 +215,112 @@ fn unrelated_root_edits_do_not_block_unwrap_and_round_trip_repeats() {
 }
 
 #[test]
+fn generated_policy_does_not_taint_the_session_on_the_first_call() {
+    use mcp_policyproxy::{config::Config, session::Session, taint};
+
+    let dir = tempfile::tempdir().unwrap();
+    let client = dir.path().join("client.json");
+    let policy = dir.path().join("policy.yaml");
+    let env = dir.path().join("secrets.json");
+    let original = serde_json::json!({
+        "mcpServers": {
+            "local": {"command": "node", "args": ["server.js"]},
+            "remote": {
+                "url": "https://remote.example/mcp",
+                "headers": {"Authorization": "Bearer token"}
+            }
+        }
+    });
+    fs::write(&client, serde_json::to_vec_pretty(&original).unwrap()).unwrap();
+    let result = wrap::wrap(&client, &policy, &env).unwrap();
+    let text = fs::read_to_string(&result.policy_path).unwrap();
+    let config: Config = serde_saphyr::from_str(&text).unwrap();
+    assert!(config.taint.rules.is_empty(), "wrap must not self-trigger");
+
+    let mut session = Session::default();
+    for server in config.servers.keys() {
+        session.add_labels(config.labels_for(server));
+        for target in config.servers.keys() {
+            assert!(
+                !taint::should_deny(
+                    &config.taint,
+                    &session,
+                    &config.labels_for(target),
+                    target,
+                    "any_tool"
+                ),
+                "first call on {server} tainted the session and denied {target}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn backup_generated_policy_and_env_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let client = dir.path().join("client.json");
+    let policy = dir.path().join("policy.yaml");
+    let env = dir.path().join("secrets.json");
+    fs::write(
+        &client,
+        serde_json::to_vec(&serde_json::json!({
+            "mcpServers": {"local": {"command": "node", "env": {"TOKEN": "plaintext"}}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    wrap::wrap(&client, &policy, &env).unwrap();
+    for path in [
+        client.with_extension("json.bak"),
+        policy.clone(),
+        env.clone(),
+    ] {
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{} is {mode:o}", path.display());
+    }
+}
+
+#[test]
+fn wrap_preserves_variable_references_for_runtime_expansion() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = dir.path().join("client.json");
+    let policy = dir.path().join("policy.yaml");
+    let env = dir.path().join("secrets.json");
+    fs::write(
+        &client,
+        serde_json::to_vec(&serde_json::json!({
+            "mcpServers": {
+                "local": {
+                    "command": "node",
+                    "args": ["--token", "${MY_REAL_TOKEN}"],
+                    "env": {"TOKEN": "${MY_REAL_TOKEN}"}
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let result = wrap::wrap(&client, &policy, &env).unwrap();
+    let generated: Value = serde_json::from_slice(&fs::read(&result.policy_path).unwrap()).unwrap();
+    assert_eq!(
+        generated["servers"]["local"]["cmd"],
+        serde_json::json!(["node", "--token", "${MY_REAL_TOKEN}"])
+    );
+    let secrets: Value = serde_json::from_slice(&fs::read(&result.env_file).unwrap()).unwrap();
+    assert!(
+        secrets
+            .as_object()
+            .unwrap()
+            .values()
+            .any(|value| value == "${MY_REAL_TOKEN}"),
+        "{secrets}"
+    );
+}
+
+#[test]
 fn resolves_client_paths_for_supported_ides() {
     let explicit = PathBuf::from("/tmp/explicit-mcp.json");
     assert_eq!(

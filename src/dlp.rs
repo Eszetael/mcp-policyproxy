@@ -462,7 +462,7 @@ fn detector_patterns() -> &'static [(&'static str, Regex)] {
         ("anthropic", Regex::new(r"\bsk-ant-[A-Za-z0-9_-]{20,}\b").unwrap()),
         ("openai_proj", Regex::new(r"\bsk-proj-[A-Za-z0-9_-]{20,}\b").unwrap()),
         ("stripe", Regex::new(r"\b(?:sk|rk)_live_[A-Za-z0-9]{16,}\b").unwrap()),
-        ("private_key", Regex::new(r"(?s)-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----.*?-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----").unwrap()),
+        ("private_key", Regex::new(r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----").unwrap()),
         ("db_url", Regex::new(r"(?i)\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis)://[^:/@\s]+:[^@\s]+@([^:/\s]+)[^\s]*").unwrap()),
     ]).as_slice()
 }
@@ -537,5 +537,31 @@ mod tests {
         let replaced = scan.value["text"].as_str().unwrap();
         assert!(!replaced.contains("AKIA"));
         assert!(replaced.starts_with("[REDACTED:aws:"));
+    }
+
+    #[test]
+    fn every_private_key_header_is_detected() {
+        let d = Dlp::new(1 << 20, vec!["private_key".into()]);
+        for header in [
+            "RSA PRIVATE KEY",
+            "DSA PRIVATE KEY",
+            "EC PRIVATE KEY",
+            "OPENSSH PRIVATE KEY",
+            "ENCRYPTED PRIVATE KEY",
+            "PRIVATE KEY",
+            "PGP PRIVATE KEY BLOCK",
+        ] {
+            let pem = format!("-----BEGIN {header}-----\nZmFrZQ==\n-----END {header}-----");
+            let scan = d.scan(&serde_json::json!({"key": pem}), true);
+            assert_eq!(scan.detections, 1, "missed header: {header}");
+            assert_eq!(scan.redactions, 1, "did not redact: {header}");
+            assert!(
+                scan.value["key"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("[REDACTED:private_key:"),
+                "unexpected redaction for {header}: {scan:?}"
+            );
+        }
     }
 }

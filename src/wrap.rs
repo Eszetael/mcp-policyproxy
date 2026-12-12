@@ -20,15 +20,37 @@ pub struct WrapResult {
 }
 
 pub fn wrap(path: &Path, policy_path: &Path, env_path: &Path) -> Result<WrapResult, String> {
+    wrap_with_options(path, policy_path, env_path, false, "file")
+}
+
+/// `client` is only used for metadata/default filenames; it never changes
+/// enforcement. `force` allows replacing files that were generated for a
+/// different client config.
+pub fn wrap_with_options(
+    path: &Path,
+    policy_path: &Path,
+    env_path: &Path,
+    force: bool,
+    client: &str,
+) -> Result<WrapResult, String> {
+    let client_path = absolute_path(path)?;
+    let client_source = client_path.to_string_lossy().into_owned();
     let policy_path = absolute_path(policy_path)?;
     let (env_path, env_warning) = resolve_env_path(absolute_path(env_path)?);
-    let bytes = fs::read(path).map_err(|e| e.to_string())?;
+    ensure_not_foreign(&policy_path, &client_source, force)?;
+    if env_path.exists() && !force && !policy_path.exists() {
+        return Err(format!(
+            "refusing to overwrite existing env file {}; pass --force or choose a different --env-file",
+            env_path.display()
+        ));
+    }
+    let bytes = fs::read(&client_path).map_err(|e| e.to_string())?;
     let mut document: Value =
         serde_json::from_slice(&bytes).map_err(|e| format!("config must be JSON: {e}"))?;
     if document.get(WRAPPED_MARKER).and_then(Value::as_bool) == Some(true) {
         return Err("configuration is already wrapped".into());
     }
-    let backup = backup_path(path);
+    let backup = backup_path(&client_path);
     if backup.exists() {
         return Err(format!("backup already exists: {}", backup.display()));
     }
@@ -44,7 +66,12 @@ pub fn wrap(path: &Path, policy_path: &Path, env_path: &Path) -> Result<WrapResu
     let mut generated = Vec::new();
     let mut rewritten_locations = Vec::new();
     for (location, namespace, servers) in server_maps {
-        let namespace_hash = format!("{:x}", Sha256::digest(namespace.as_bytes()));
+        // Per-client/per-project policy and lockfile names: two clients wrapped
+        // in the same directory must never share or overwrite each other.
+        let scope_hash = format!(
+            "{:x}",
+            Sha256::digest(format!("{client_source}|{namespace}").as_bytes())
+        );
         let project_policy = if namespace == "global" {
             policy_path.clone()
         } else {
@@ -54,9 +81,13 @@ pub fn wrap(path: &Path, policy_path: &Path, env_path: &Path) -> Result<WrapResu
                     .file_stem()
                     .and_then(|v| v.to_str())
                     .unwrap_or("policy"),
-                &namespace_hash[..8]
+                &scope_hash[..8]
             ))
         };
+        let lock_hash = format!(
+            "{:x}",
+            Sha256::digest(format!("{}|{namespace}", project_policy.to_string_lossy()).as_bytes())
+        );
         let mut policy_servers = Map::new();
         let mut replacements = Map::new();
         let mut wrapped_any = false;
@@ -77,10 +108,20 @@ pub fn wrap(path: &Path, policy_path: &Path, env_path: &Path) -> Result<WrapResu
             }
 
             let transport = if is_remote { "http" } else { "stdio" };
+            // Never put both `private` and `egress` on one server: with the
+            // Lethal Trifecta rule that taints the session on the first result
+            // and denies every later call. Local stdio servers are `local`,
+            // remote HTTP servers are `egress`; the generated policy leaves
+            // `taint.rules` empty so wrapping is usable out of the box.
+            let labels = if is_remote {
+                json!(["egress"])
+            } else {
+                json!(["local"])
+            };
             let mut entry = json!({
                 "transport":transport,
                 "env_file":env_path.to_string_lossy(),
-                "labels":["private","egress"]
+                "labels":labels
             });
             if is_remote {
                 entry["url"] = server["url"].clone();
@@ -154,16 +195,19 @@ pub fn wrap(path: &Path, policy_path: &Path, env_path: &Path) -> Result<WrapResu
             let policy = json!({
                 "version":1,
                 "defaults":{"on_error":"deny","max_frame_bytes":16777216},
-                // Every generated policy gets its OWN lockfile so multiple
-                // projects wrapped into the same directory never collide.
-                "lockfile":{"path":format!("mcp-lock-{}.json", &namespace_hash[..8])},
+                // Every generated policy gets its OWN lockfile (per client and
+                // per project) so wrapping two clients never collides.
+                "lockfile":{"path":format!("mcp-lock-{}.json", &lock_hash[..8])},
                 "lazy_loading":{"mode":"off"},
                 "dlp":{"inbound_mode":"taint_only","outbound_mode":"redact","max_scan_bytes":2097152},
-                "taint":{"rules":[{
-                    "when_tainted":["private","secret_seen"],
-                    "on_target":["egress"],
-                    "action":"deny"
-                }]},
+                // Opt-in taint: empty rules keep wrap-generated policies
+                // usable; see README for enabling the Lethal Trifecta rule.
+                "taint":{"rules":[]},
+                "protected_paths":[
+                    client_source.clone(),
+                    backup.to_string_lossy(),
+                ],
+                "wrap":{"source":client_source.clone(),"client":client},
                 "servers":policy_servers
             });
             generated.push((
@@ -187,8 +231,13 @@ pub fn wrap(path: &Path, policy_path: &Path, env_path: &Path) -> Result<WrapResu
         .first()
         .cloned()
         .unwrap_or_else(|| policy_path.clone());
+    for (generated_path, _) in &generated {
+        ensure_not_foreign(generated_path, &client_source, force)?;
+    }
     for (generated_path, contents) in generated {
-        write_atomic(&generated_path, &contents)?;
+        // Generated policies may contain literal secrets in `args`; keep
+        // them at 0600 like the env file.
+        write_atomic_mode(&generated_path, &contents, Some(0o600))?;
     }
     write_atomic_mode(
         &env_path,
@@ -212,7 +261,7 @@ pub fn wrap(path: &Path, policy_path: &Path, env_path: &Path) -> Result<WrapResu
         .ok_or("config root must be object")?
         .insert(INTEGRITY_MARKER.into(), Value::String(integrity));
     write_atomic(
-        path,
+        &client_path,
         &serde_json::to_vec_pretty(&document).map_err(|e| e.to_string())?,
     )?;
     Ok(WrapResult {
@@ -242,7 +291,10 @@ pub fn unwrap(path: &Path) -> Result<(), String> {
         .remove(INTEGRITY_MARKER);
     let actual = hash_wrapped_surface(&document)?;
     if actual != expected {
-        return Err("wrapped configuration was edited; refusing unwrap".into());
+        return Err(
+            "wrapped configuration was edited; refusing unwrap. Restore the rewritten mcpServers section or remove the mcp-policyproxy entry manually, then retry unwrap"
+                .into(),
+        );
     }
     let backup = backup_path(path);
     let original_bytes = fs::read(&backup).map_err(|e| format!("read backup: {e}"))?;
@@ -371,10 +423,16 @@ fn resolve_env_path(requested: PathBuf) -> (PathBuf, Option<String>) {
     if !inside_git_repo(&requested) {
         return (requested, None);
     }
+    // Keep the requested file name (per-client default names) so two clients
+    // wrapped inside one Git repository do not share the fallback secrets file.
+    let file_name = requested
+        .file_name()
+        .map(std::ffi::OsStr::to_os_string)
+        .unwrap_or_else(|| "secrets.json".into());
     let fallback = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .map(|base| base.join("mcp-policyproxy/secrets.json"));
+        .map(|base| base.join("mcp-policyproxy").join(&file_name));
     match fallback {
         Some(path) if !inside_git_repo(&path) => {
             let warning = format!(
@@ -408,6 +466,65 @@ fn backup_path(path: &Path) -> PathBuf {
         "{}.bak",
         path.extension().and_then(|v| v.to_str()).unwrap_or("json")
     ))
+}
+
+/// Never silently replace a generated policy that belongs to another client
+/// config (or a hand-written policy). Re-wrapping the same client after
+/// `unwrap` is allowed because the recorded source matches.
+fn ensure_not_foreign(path: &Path, source: &str, force: bool) -> Result<(), String> {
+    if force || !path.exists() {
+        return Ok(());
+    }
+    let bytes = fs::read(path).map_err(|e| e.to_string())?;
+    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+        return Err(format!(
+            "refusing to overwrite existing {} (not generated by wrap); pass --force or choose a different path",
+            path.display()
+        ));
+    };
+    match value.pointer("/wrap/source").and_then(Value::as_str) {
+        Some(existing) if existing == source => Ok(()),
+        Some(existing) => Err(format!(
+            "refusing to overwrite {} generated for {existing}; pass --force or choose a different --policy/--env-file",
+            path.display()
+        )),
+        None => Err(format!(
+            "refusing to overwrite existing {} (not generated by wrap); pass --force or choose a different path",
+            path.display()
+        )),
+    }
+}
+
+/// Per-client default paths keep two wraps in one directory from overwriting
+/// each other. `client` is `cursor`, `claude-code`, `claude-desktop` or
+/// `file-<hash>` for an explicit path.
+pub fn default_policy_path(client: &str) -> PathBuf {
+    PathBuf::from(format!("policy-{client}.yaml"))
+}
+
+pub fn default_env_path(client: &str) -> PathBuf {
+    PathBuf::from(format!("policy-{client}.env.json"))
+}
+
+/// Stable label for per-client default file names and wrap metadata. An
+/// explicit `--file` gets a short hash so two different configs in the same
+/// directory cannot collide.
+pub fn client_label(file: &Path, cursor: bool, claude_code: bool, claude_desktop: bool) -> String {
+    if cursor {
+        return "cursor".into();
+    }
+    if claude_code {
+        return "claude-code".into();
+    }
+    if claude_desktop {
+        return "claude-desktop".into();
+    }
+    let absolute = absolute_path(file).unwrap_or_else(|_| file.to_owned());
+    let digest = format!(
+        "{:x}",
+        Sha256::digest(absolute.to_string_lossy().as_bytes())
+    );
+    format!("file-{}", &digest[..8])
 }
 
 fn absolute_path(path: &Path) -> Result<PathBuf, String> {

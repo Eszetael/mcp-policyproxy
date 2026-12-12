@@ -11,6 +11,14 @@ pub struct HttpTransport {
     max_frame_bytes: usize,
 }
 
+/// Error prefix used by the upstream manager to detect a lost Streamable HTTP
+/// session (the server restarted or expired it) and re-initialize once.
+pub const SESSION_EXPIRED: &str = "upstream session expired";
+
+pub fn is_session_expired(error: &str) -> bool {
+    error.starts_with(SESSION_EXPIRED)
+}
+
 impl HttpTransport {
     pub fn new(url: String, headers: reqwest::header::HeaderMap) -> Result<Self, String> {
         Self::with_limit(url, headers, crate::transport::stdio::MAX_FRAME_BYTES)
@@ -47,6 +55,15 @@ impl HttpTransport {
         .await
     }
 
+    /// Forget the stateful session id so the next initialize starts a new one.
+    pub fn clear_session(&mut self) {
+        self.session_id = None;
+    }
+
+    pub fn has_session(&self) -> bool {
+        self.session_id.is_some()
+    }
+
     pub async fn post_with_headers(
         &mut self,
         message: &Value,
@@ -81,6 +98,11 @@ impl HttpTransport {
         response: Response,
         expected_id: Option<&Value>,
     ) -> Result<Vec<Value>, String> {
+        if response.status() == StatusCode::NOT_FOUND {
+            // Streamable HTTP uses 404 for an unknown/expired Mcp-Session-Id.
+            self.session_id = None;
+            return Err(format!("{SESSION_EXPIRED} (HTTP 404)"));
+        }
         if response.status().is_server_error() {
             return Err(format!("upstream HTTP {}", response.status()));
         }

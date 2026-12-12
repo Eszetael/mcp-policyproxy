@@ -15,7 +15,20 @@ pub struct Config {
     pub lazy_loading: LazyConfig,
     pub dlp: DlpConfig,
     pub taint: TaintConfig,
+    /// Additional files the self-protect tripwire must cover. `wrap` records
+    /// the wrapped client config and its backup here.
+    pub protected_paths: Vec<PathBuf>,
+    /// Metadata written by `wrap` so a later `wrap` can tell whether an
+    /// existing generated policy belongs to the same client config.
+    pub wrap: Option<WrapMetadata>,
     pub servers: BTreeMap<String, ServerConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WrapMetadata {
+    pub source: String,
+    pub client: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -24,6 +37,9 @@ pub struct Defaults {
     pub on_error: String,
     pub list_timeout_ms: u64,
     pub call_timeout_ms: u64,
+    /// Human-in-the-loop elicitation is not a tool call and needs much longer
+    /// than `call_timeout_ms`.
+    pub elicitation_timeout_ms: u64,
     pub max_frame_bytes: usize,
     pub circuit_breaker: CircuitConfig,
 }
@@ -128,6 +144,8 @@ impl Default for Config {
             lazy_loading: LazyConfig::default(),
             dlp: DlpConfig::default(),
             taint: TaintConfig::default(),
+            protected_paths: Vec::new(),
+            wrap: None,
             servers: BTreeMap::new(),
         }
     }
@@ -138,6 +156,7 @@ impl Default for Defaults {
             on_error: "deny".into(),
             list_timeout_ms: 5000,
             call_timeout_ms: 15000,
+            elicitation_timeout_ms: 120_000,
             max_frame_bytes: 16 * 1024 * 1024,
             circuit_breaker: CircuitConfig::default(),
         }
@@ -284,6 +303,9 @@ impl Config {
         }
         if self.defaults.max_frame_bytes == 0 || self.dlp.max_scan_bytes == 0 {
             return Err("frame and scan limits must be positive".into());
+        }
+        if self.defaults.elicitation_timeout_ms == 0 {
+            return Err("elicitation_timeout_ms must be positive".into());
         }
         for (server, config) in &self.servers {
             if !valid_server_id(server) {

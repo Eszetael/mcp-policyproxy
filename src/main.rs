@@ -49,12 +49,16 @@ enum Command {
         claude_code: bool,
         #[arg(long, conflicts_with_all = ["file", "cursor", "claude_code"])]
         claude_desktop: bool,
-        #[arg(long, default_value = "policy.yaml")]
-        policy: PathBuf,
-        #[arg(long, default_value = "policy.env.json")]
-        env_file: PathBuf,
+        #[arg(long)]
+        policy: Option<PathBuf>,
+        #[arg(long)]
+        env_file: Option<PathBuf>,
         #[arg(long)]
         unwrap: bool,
+        /// Replace an existing policy/env file generated for a different
+        /// client config.
+        #[arg(long)]
+        force: bool,
     },
     /// Restore a previously wrapped IDE JSON config (alias for `wrap --unwrap`).
     Unwrap {
@@ -118,12 +122,16 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
             policy,
             env_file,
             unwrap: do_unwrap,
+            force,
         } => {
             let file = wrap::resolve_client_path(file, cursor, claude_code, claude_desktop)?;
             if do_unwrap {
                 wrap::unwrap(&file)?;
             } else {
-                let result = wrap::wrap(&file, &policy, &env_file)?;
+                let client = wrap::client_label(&file, cursor, claude_code, claude_desktop);
+                let policy = policy.unwrap_or_else(|| wrap::default_policy_path(&client));
+                let env_file = env_file.unwrap_or_else(|| wrap::default_env_path(&client));
+                let result = wrap::wrap_with_options(&file, &policy, &env_file, force, &client)?;
                 eprintln!(
                     "wrote policy to {}; secrets to {}",
                     result.policy_path.display(),
@@ -169,9 +177,17 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
 
 async fn run_proxy(config_path: PathBuf) -> Result<(), String> {
     let mut config = Config::from_path(&config_path)?;
+    resolve_config_paths(&mut config, &config_path);
     if config.lockfile.path.is_relative() {
         let parent = config_path.parent().unwrap_or_else(|| Path::new("."));
         config.lockfile.path = parent.join(&config.lockfile.path);
+    }
+    if !config.lockfile.path.exists() {
+        return Err(format!(
+            "lockfile {} does not exist; run `mcp-policyproxy lock init --config {}` first",
+            config.lockfile.path.display(),
+            config_path.display()
+        ));
     }
     let lockfile = Lockfile::load(&config.lockfile.path)?;
     if lockfile.version != 1 {
@@ -344,8 +360,23 @@ async fn write_json_line<W: tokio::io::AsyncWrite + Unpin>(
     writer.flush().await.map_err(|e| e.to_string())
 }
 
+fn resolve_config_paths(config: &mut Config, config_path: &Path) {
+    let base = config_path.parent().unwrap_or_else(|| Path::new("."));
+    if config.lockfile.path.is_relative() {
+        config.lockfile.path = base.join(&config.lockfile.path);
+    }
+    for server in config.servers.values_mut() {
+        if let Some(env_file) = &server.env_file
+            && env_file.is_relative()
+        {
+            server.env_file = Some(base.join(env_file));
+        }
+    }
+}
+
 async fn lock_init(config_path: PathBuf) -> Result<(), String> {
     let mut config = Config::from_path(&config_path)?;
+    resolve_config_paths(&mut config, &config_path);
     let lock_path = if config.lockfile.path.is_relative() {
         config_path
             .parent()
@@ -366,14 +397,10 @@ async fn lock_init(config_path: PathBuf) -> Result<(), String> {
         ..Lockfile::default()
     };
     for (server, server_config) in &config.servers {
-        let response = upstreams
-            .call(server, server_config, "tools/list", json!({}), json!(1))
+        let tools = upstreams
+            .list_all(server, server_config, "tools/list", "tools")
             .await?;
-        let tools = response
-            .pointer("/result/tools")
-            .and_then(Value::as_array)
-            .ok_or_else(|| format!("{server} tools/list returned no tools array"))?;
-        for tool in tools {
+        for tool in &tools {
             eprintln!(
                 "lock init review: {server}/{}: {}",
                 tool["name"].as_str().unwrap_or("?"),
@@ -392,14 +419,23 @@ async fn lock_init(config_path: PathBuf) -> Result<(), String> {
             eprintln!("lock init review: {server} instructions: {instructions}");
         }
         lockfile.pin_surface(server, "instructions", &instructions)?;
-        for method in ["prompts/list", "resources/list", "resources/templates/list"] {
-            let surface = upstreams
-                .call(server, server_config, method, json!({}), json!(2))
-                .await?;
-            let metadata = surface
-                .get("result")
-                .cloned()
-                .unwrap_or_else(|| json!({"unsupported":true}));
+        for (method, result_key) in [
+            ("prompts/list", "prompts"),
+            ("resources/list", "resources"),
+            ("resources/templates/list", "resourceTemplates"),
+        ] {
+            let metadata = match upstreams
+                .list_all(server, server_config, method, result_key)
+                .await
+            {
+                Ok(items) => json!({result_key: items}),
+                // Servers may omit prompts/resources entirely; keep the
+                // historical `unsupported` marker instead of failing init.
+                Err(error) if error.contains("-32601") || error.contains("Method not found") => {
+                    json!({"unsupported":true})
+                }
+                Err(error) => return Err(error),
+            };
             if !metadata.is_null() && metadata.get("unsupported").is_none() {
                 eprintln!("lock init review: {server} {method}: {metadata}");
             }

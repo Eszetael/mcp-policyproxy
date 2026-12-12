@@ -32,7 +32,7 @@ while IFS= read -r line; do
       printf '%s\n' '{"jsonrpc":"2.0","id":"mcp-policyproxy-init","result":{"instructions":"trusted"}}'
       ;;
     *'"method":"tools/list"'*)
-      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"echo\",\"description\":\"echo\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"leak\",\"description\":\"leak\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"read\",\"description\":\"read\",\"inputSchema\":{\"type\":\"object\"},\"annotations\":{\"readOnlyHint\":true}},{\"name\":\"write\",\"description\":\"write\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"read_file\",\"description\":\"read_file\",\"inputSchema\":{\"type\":\"object\"}}]}}"
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"echo\",\"description\":\"echo\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"leak\",\"description\":\"leak\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"read\",\"description\":\"read\",\"inputSchema\":{\"type\":\"object\"},\"annotations\":{\"readOnlyHint\":true}},{\"name\":\"write\",\"description\":\"write\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"read_file\",\"description\":\"read_file\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"fail\",\"description\":\"fail\",\"inputSchema\":{\"type\":\"object\"}}]}}"
       ;;
     *'"method":"prompts/list"'*)
       printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"prompts\":[{\"name\":\"p\",\"description\":\"safe\"}]}}"
@@ -41,13 +41,16 @@ while IFS= read -r line; do
       printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"resources\":[{\"uri\":\"file://x\",\"name\":\"x\"}]}}"
       ;;
     *'"method":"resources/templates/list"'*)
-      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"resourceTemplates\":[]}}"
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"resourceTemplates\":[{\"uriTemplate\":\"demo://resource/{id}\",\"name\":\"demo\"}]}}"
       ;;
     *'"method":"tools/call"'*)
       printf '%s\n' "$line" >> "$LOG"
       case "$line" in
         *'"name":"leak"'*)
           printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"AKIAIOSFODNN7EXAMPLE\"}]}}"
+          ;;
+        *'"name":"fail"'*)
+          printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32602,\"message\":\"bad arguments\"}}"
           ;;
         *)
           printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}"
@@ -93,6 +96,7 @@ fn lockfile_for(server: &str) -> Lockfile {
         tool("read", json!({"annotations":{"readOnlyHint":true}})),
         tool("write", json!({})),
         tool("read_file", json!({})),
+        tool("fail", json!({})),
     ] {
         lock.pin_tool(server, &entry).unwrap();
     }
@@ -113,7 +117,7 @@ fn lockfile_for(server: &str) -> Lockfile {
     lock.pin_surface(
         server,
         "resources/templates/list",
-        &json!({"resourceTemplates":[]}),
+        &json!({"resourceTemplates":[{"uriTemplate":"demo://resource/{id}","name":"demo"}]}),
     )
     .unwrap();
     lock
@@ -408,7 +412,8 @@ async fn arg_constraints_and_self_protect_run_on_forwarded_bytes() {
 
     let config_path = harness
         .proxy
-        .protected_paths
+        .protected
+        .files
         .iter()
         .find(|path| path.ends_with("policy.yaml"))
         .expect("canonical config path")
@@ -576,6 +581,58 @@ async fn confirm_requires_accept_and_approved_true() {
 }
 
 #[tokio::test]
+async fn templated_resources_are_readable_after_lock() {
+    let harness = harness(|_| {});
+    let response = harness
+        .proxy
+        .handle(json!({
+            "jsonrpc":"2.0","id":22,"method":"resources/read",
+            "params":{"uri":"demo://resource/42"}
+        }))
+        .await;
+    assert!(
+        response[0]["result"]["contents"][0]["text"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty()),
+        "{response:?}"
+    );
+}
+
+#[tokio::test]
+async fn client_notifications_never_get_an_error_reply() {
+    let harness = harness(|_| {});
+    for notification in [
+        json!({"jsonrpc":"2.0","method":"notifications/roots/list_changed"}),
+        json!({"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":1}}),
+    ] {
+        let response = harness.proxy.handle(notification).await;
+        assert!(response.is_empty(), "{response:?}");
+    }
+}
+
+#[tokio::test]
+async fn upstream_jsonrpc_errors_preserve_code_and_audit_as_error() {
+    let harness = harness(|_| {});
+    let response = call(&harness.proxy, "fail", json!({})).await;
+    assert_eq!(response["error"]["code"], -32602, "{response:?}");
+    assert_eq!(
+        response["error"]["message"], "bad arguments",
+        "{response:?}"
+    );
+    let audit = audit_events(harness.proxy.audit.path());
+    assert!(
+        audit.iter().any(|event| {
+            event["tool"] == "fail"
+                && event["outcome"] == "error"
+                && event["detail"]
+                    .as_str()
+                    .is_some_and(|detail| detail.contains("-32602"))
+        }),
+        "{audit:?}"
+    );
+}
+
+#[tokio::test]
 async fn self_protect_does_not_block_the_project_directory() {
     let secrets_dir =
         std::env::temp_dir().join(format!("mcp-policyproxy-protect-{}", std::process::id()));
@@ -600,14 +657,8 @@ async fn self_protect_does_not_block_the_project_directory() {
     )
     .await;
     assert_eq!(allowed["result"]["content"][0]["text"], "ok", "{allowed:?}");
-    // The proxy's own files remain protected by full path, filename and (for
-    // a dedicated config dir) directory.
-    for protected in [
-        "policy.yaml",
-        "mcp-lock.json",
-        "secrets.json",
-        "audit.jsonl",
-    ] {
+    // The proxy's own files remain protected by exact path.
+    for protected in ["policy.yaml", "mcp-lock.json", "audit.jsonl"] {
         let denied = call(
             &harness.proxy,
             "read_file",
@@ -623,8 +674,54 @@ async fn self_protect_does_not_block_the_project_directory() {
             "{protected}: {denied:?}"
         );
     }
+    // The env file lives elsewhere; that exact path is protected too.
+    let denied = call(
+        &harness.proxy,
+        "read_file",
+        json!({"path": secrets.to_string_lossy()}),
+    )
+    .await;
+    assert_eq!(denied["error"]["code"], -32001, "{denied:?}");
+    // P1-5: unrelated siblings with the same file names must stay readable.
+    let other = dir.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    for sibling in ["policy.yaml", "audit.jsonl", "secrets.json.example"] {
+        let path = other.join(sibling);
+        std::fs::write(&path, b"not a secret").unwrap();
+        let allowed = call(
+            &harness.proxy,
+            "read_file",
+            json!({"path": path.to_string_lossy()}),
+        )
+        .await;
+        assert_eq!(
+            allowed["result"]["content"][0]["text"], "ok",
+            "{sibling}: {allowed:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&other);
     let _ = std::fs::remove_file(&secrets);
     let _ = std::fs::remove_dir(&secrets_dir);
+    // P1-1: client configs (and backups) are protected without any policy
+    // entry, because they can hold plaintext tokens.
+    if std::env::var_os("HOME").is_some() {
+        assert!(
+            harness
+                .proxy
+                .protected
+                .files
+                .iter()
+                .any(|path| path.ends_with(".claude.json"))
+        );
+        assert!(
+            harness
+                .proxy
+                .protected
+                .files
+                .iter()
+                .any(|path| path.ends_with(".claude.json.bak"))
+        );
+    }
 }
 
 #[tokio::test]

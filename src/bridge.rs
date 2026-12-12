@@ -58,6 +58,40 @@ pub fn parse_sse(text: &str) -> Vec<Value> {
         .collect()
 }
 
+/// Match a concrete URI against an RFC 6570 URI template as used by MCP
+/// `resourceTemplates`. Covers the operators MCP servers commonly emit
+/// (`{var}`, `{+var}`, `{#var}`, `{/var}`, `{?var}`, `{&var}`); expansion is
+/// matched at the segment/query level rather than by full RFC 6570 parsing.
+pub fn uri_template_matches(template: &str, uri: &str) -> bool {
+    let mut pattern = String::from("^");
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        pattern.push_str(&regex::escape(&rest[..open]));
+        let Some(close_rel) = rest[open + 1..].find('}') else {
+            pattern.push_str(&regex::escape(&rest[open..]));
+            rest = "";
+            break;
+        };
+        let close = open + 1 + close_rel;
+        let expression = &rest[open + 1..close];
+        let operator = expression.chars().next().unwrap_or(' ');
+        match operator {
+            '+' => pattern.push_str(".+"),
+            '#' => pattern.push_str("#.*"),
+            '/' => pattern.push_str("(?:/[^/?#]*)"),
+            '.' => pattern.push_str("(?:\\.[^./?#]*)"),
+            ';' => pattern.push_str("(?:;[^?#]*)"),
+            '?' => pattern.push_str("(?:\\?[^#]*)"),
+            '&' => pattern.push_str("(?:&[^#]*)"),
+            _ => pattern.push_str("[^/?#]+"),
+        }
+        rest = &rest[close + 1..];
+    }
+    pattern.push_str(&regex::escape(rest));
+    pattern.push('$');
+    regex::Regex::new(&pattern).is_ok_and(|regex| regex.is_match(uri))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CircuitState {
     Closed,
@@ -116,5 +150,34 @@ impl CircuitBreaker {
         if self.failures >= self.threshold {
             self.opened_at = Some(std::time::Instant::now());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resource_templates_match_concrete_uris() {
+        assert!(uri_template_matches(
+            "demo://resource/dynamic/text/{id}",
+            "demo://resource/dynamic/text/1"
+        ));
+        assert!(!uri_template_matches(
+            "demo://resource/dynamic/text/{id}",
+            "demo://resource/dynamic/text/1/extra"
+        ));
+        assert!(!uri_template_matches(
+            "demo://resource/dynamic/text/{id}",
+            "demo://resource/dynamic/other/1"
+        ));
+        assert!(uri_template_matches(
+            "file:///{+path}",
+            "file:///home/user/notes.txt"
+        ));
+        assert!(uri_template_matches(
+            "demo://search{?q,limit}",
+            "demo://search?q=x&limit=2"
+        ));
     }
 }

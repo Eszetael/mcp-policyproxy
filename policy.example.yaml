@@ -5,6 +5,7 @@ defaults:
   on_error: deny # strict fail-closed
   list_timeout_ms: 5000
   call_timeout_ms: 15000
+  elicitation_timeout_ms: 120000 # human approval gets its own, longer timeout
   max_frame_bytes: 16777216 # 16 MiB stdio frame cap
   circuit_breaker:
     failures: 3

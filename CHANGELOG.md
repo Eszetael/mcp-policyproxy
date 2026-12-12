@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `wrap`-generated policies no longer label every server `private` + `egress`
+  with a self-triggering Lethal Trifecta rule: stdio servers are `local`, HTTP
+  servers are `egress`, and generated `taint.rules` are empty. README documents
+  how to opt in.
+- `wrap` now uses per-client default policy/env files
+  (`policy-cursor.yaml`, `policy-claude-code.yaml`, `policy-file-<hash>.yaml`,
+  ...), per-client/per-project lockfile names, a per-client config-dir fallback
+  for secrets moved out of Git, and refuses to overwrite files generated for
+  another client unless `--force` is passed.
+- Self-protect protects wrapped client configs and their `.bak` backups,
+  matches protected files exactly after path/symlink normalization (siblings
+  such as `other/policy.yaml` work again), and protects the policy directory
+  and its parent chain against move/rename/delete.
+- HTTP upstreams re-initialize once and retry after a 404/session loss instead
+  of quarantining every tool; the lockfile error message now distinguishes
+  upstream unavailability and points at `lock init`.
+- `${VAR}` / `${VAR:-default}` in env values, HTTP headers and `cmd` args are
+  expanded recursively at spawn time, including values that came from a
+  wrapped env file.
+- DLP detects `ENCRYPTED PRIVATE KEY`, `PGP PRIVATE KEY BLOCK`, and DSA/EC/
+  OPENSSH private key headers.
+- `resources/read` accepts URIs matching a pinned resource template.
+- All `tools|prompts|resources|resources/templates` lists follow `nextCursor`
+  in both the proxy and `lock init`.
+- Client notifications no longer receive `id: null` error replies; upstream
+  JSON-RPC error codes/messages are preserved and audited as errors; the
+  circuit breaker resets only on a successful `tools/call`; generated policies
+  are written `0600`; missing-lockfile startup errors point at `lock init`;
+  elicitation uses its own `elicitation_timeout_ms` (default 120 s).
+
 ## [0.1.0] - 2026-12-12
 
 First public release.

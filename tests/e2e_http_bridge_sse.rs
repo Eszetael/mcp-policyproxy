@@ -29,8 +29,10 @@ async fn real_http_bridge_sse_sessions_headers_and_breaker_recovery() {
     let address = listener.local_addr().unwrap();
     let slow_calls = Arc::new(AtomicUsize::new(0));
     let initialized_requests = Arc::new(AtomicUsize::new(0));
+    let expire_inits = Arc::new(AtomicUsize::new(0));
     let counts = Arc::clone(&slow_calls);
     let initialized = Arc::clone(&initialized_requests);
+    let expirations = Arc::clone(&expire_inits);
     tokio::spawn(async move {
         loop {
             let Ok((socket, _)) = listener.accept().await else {
@@ -38,8 +40,9 @@ async fn real_http_bridge_sse_sessions_headers_and_breaker_recovery() {
             };
             let counts = Arc::clone(&counts);
             let initialized = Arc::clone(&initialized);
+            let expirations = Arc::clone(&expirations);
             tokio::spawn(async move {
-                serve_request(socket, counts, initialized).await;
+                serve_request(socket, counts, initialized, expirations).await;
             });
         }
     });
@@ -113,7 +116,17 @@ async fn real_http_bridge_sse_sessions_headers_and_breaker_recovery() {
     assert_eq!(notifications.len(), 1);
     assert_eq!(notifications[0].1["method"], "notifications/progress");
 
-    // ---- Separate list vs call timeouts ------------------------------
+    // ---- HTTP session loss (404) -> re-initialize and retry once --------
+    let expire = http_config(format!("http://{address}/expire"));
+    let after_restart = manager
+        .call("expire", &expire, "tools/list", json!({}), json!(13))
+        .await
+        .unwrap();
+    assert_eq!(after_restart["result"]["tools"][0]["name"], "after_restart");
+    assert!(
+        expire_inits.load(Ordering::SeqCst) >= 2,
+        "proxy did not re-initialize after the 404 session loss"
+    );
     let split_manager = UpstreamManager::with_durations(
         Duration::from_millis(25),
         Duration::from_secs(1),
@@ -217,6 +230,58 @@ async fn real_http_bridge_sse_sessions_headers_and_breaker_recovery() {
             .is_ok()
     );
 
+    // A successful tools/list must not reset the tool-call failure streak.
+    let reset_manager = UpstreamManager::with_durations(
+        Duration::from_secs(1),
+        Duration::from_millis(25),
+        3,
+        Duration::from_secs(1),
+    );
+    let reset = http_config(format!("http://{address}/breaker"));
+    for id in 1..=2 {
+        assert!(
+            reset_manager
+                .call(
+                    "reset",
+                    &reset,
+                    "tools/call",
+                    json!({"name":"slow"}),
+                    json!(id)
+                )
+                .await
+                .is_err()
+        );
+    }
+    assert!(
+        reset_manager
+            .call("reset", &reset, "tools/list", json!({}), json!(3))
+            .await
+            .is_ok()
+    );
+    assert!(
+        reset_manager
+            .call(
+                "reset",
+                &reset,
+                "tools/call",
+                json!({"name":"slow"}),
+                json!(4)
+            )
+            .await
+            .is_err()
+    );
+    let opened = reset_manager
+        .call(
+            "reset",
+            &reset,
+            "tools/call",
+            json!({"name":"slow"}),
+            json!(5),
+        )
+        .await
+        .unwrap_err();
+    assert!(opened.contains("circuit breaker is open"), "{opened}");
+
     let mut breaker = CircuitBreaker::new(2, Duration::ZERO);
     breaker.transport_failure();
     breaker.transport_failure();
@@ -243,6 +308,7 @@ async fn serve_request(
     mut socket: TcpStream,
     slow_calls: Arc<AtomicUsize>,
     initialized_requests: Arc<AtomicUsize>,
+    expire_inits: Arc<AtomicUsize>,
 ) {
     let Some(request) = read_request(&mut socket).await else {
         return;
@@ -383,6 +449,55 @@ async fn serve_request(
                 Some("session-123"),
             )
             .await;
+        }
+        ("/expire", "initialize") => {
+            let count = expire_inits.fetch_add(1, Ordering::SeqCst);
+            let session = if count == 0 { "stale" } else { "fresh" };
+            return write_response(
+                &mut socket,
+                200,
+                "application/json",
+                &serde_json::to_vec(&json!({
+                    "jsonrpc":"2.0","id":id,
+                    "result":{"protocolVersion":"2025-11-25","serverInfo":{"name":"expire","version":"1"}}
+                }))
+                .unwrap(),
+                Some(session),
+            )
+            .await;
+        }
+        ("/expire", "notifications/initialized") => {
+            return write_response(&mut socket, 202, "application/json", b"", None).await;
+        }
+        ("/expire", "tools/list") => {
+            if !header_is(headers, "mcp-session-id", "fresh") {
+                return write_response(&mut socket, 404, "text/plain", b"unknown session", None)
+                    .await;
+            }
+            json!({"jsonrpc":"2.0","id":id,"result":{"tools":[{"name":"after_restart"}]}})
+        }
+        ("/breaker", "initialize") => {
+            json!({
+                "jsonrpc":"2.0","id":id,
+                "result":{"protocolVersion":"2025-11-25","serverInfo":{"name":"breaker","version":"1"}}
+            })
+        }
+        ("/breaker", "notifications/initialized") => {
+            return write_response(
+                &mut socket,
+                202,
+                "application/json",
+                b"",
+                Some("session-123"),
+            )
+            .await;
+        }
+        ("/breaker", "tools/list") => {
+            json!({"jsonrpc":"2.0","id":id,"result":{"tools":[]}})
+        }
+        ("/breaker", "tools/call") => {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            json!({"jsonrpc":"2.0","id":id,"result":{"ok":true}})
         }
         ("/reject", _) => {
             return bad_request(&mut socket, "unexpected method").await;

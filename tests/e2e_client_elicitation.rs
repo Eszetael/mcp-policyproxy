@@ -66,8 +66,17 @@ fn confirm_lockfile() -> Lockfile {
 }
 
 fn proxy(dir: &Path, timeout_ms: u64) -> (Proxy, Arc<ClientRpc>, mpsc::UnboundedReceiver<Value>) {
+    proxy_with_timeouts(dir, timeout_ms, timeout_ms)
+}
+
+fn proxy_with_timeouts(
+    dir: &Path,
+    call_timeout_ms: u64,
+    elicitation_timeout_ms: u64,
+) -> (Proxy, Arc<ClientRpc>, mpsc::UnboundedReceiver<Value>) {
     let mut config = confirm_config();
-    config.defaults.call_timeout_ms = timeout_ms;
+    config.defaults.call_timeout_ms = call_timeout_ms;
+    config.defaults.elicitation_timeout_ms = elicitation_timeout_ms;
     let mut proxy = Proxy::new(config, confirm_lockfile(), dir.join("policy.yaml"));
     let (tx, rx) = mpsc::unbounded_channel();
     let client = ClientRpc::new(tx);
@@ -337,6 +346,24 @@ async fn confirm_uses_elicitation_and_denies_without_capability() {
         rx.try_recv().is_err(),
         "confirm must never touch the client without elicitation capability"
     );
+}
+
+#[tokio::test]
+async fn elicitation_timeout_is_separate_from_call_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    // Tool call timeout is tiny, human approval gets a longer budget.
+    let (proxy, _client, mut rx) = proxy_with_timeouts(dir.path(), 25, 250);
+    initialize(&proxy, true).await;
+    let started = std::time::Instant::now();
+    let response = call_danger(&proxy).await;
+    let elapsed = started.elapsed();
+    assert_eq!(response["error"]["code"], -32001);
+    assert!(
+        elapsed >= Duration::from_millis(200),
+        "elicitation must use elicitation_timeout_ms, waited only {elapsed:?}"
+    );
+    let request = rx.try_recv().expect("timed-out elicitation request");
+    assert_eq!(request["method"], "elicitation/create");
 }
 
 #[tokio::test]
