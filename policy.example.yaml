@@ -1,54 +1,81 @@
-# Example configuration for mcp-policyproxy (v0.1)
+# Example configuration for mcp-policyproxy (v0.1.1)
 version: 1
 
 defaults:
   on_error: deny # strict fail-closed
-  timeout_ms: 15000
+  list_timeout_ms: 5000
+  call_timeout_ms: 15000
+  max_frame_bytes: 16777216 # 16 MiB stdio frame cap
   circuit_breaker:
     failures: 3
     cooldown_s: 30
 
 lockfile:
   path: "./mcp-lock.json"
-  mode: enforce # enforce | warn
+  # v0.1 always enforces lockfile (strict fail-closed)
 
 lazy_loading:
-  enabled: true
+  mode: auto # auto | always | off
   threshold_tools: 15
+  default_find_limit: 5
   pin_tools:
-    - "git.status"
-    - "git.diff"
+    - server: "git"
+      tool: "status"
+    - server: "git"
+      tool: "diff"
 
 dlp:
-  mode: redact # redact | block
+  inbound_mode: taint_only # taint_only (safe for file edits) | redact
+  outbound_mode: redact    # redact | block
+  max_scan_bytes: 2097152  # 2 MiB; larger payloads auto-taint secret_seen
   detectors:
     - aws
     - github
     - slack_xox
-    - openai
     - anthropic
+    - openai_proj
     - stripe
-    - jwt
     - private_key
     - db_url
-    - email
-    - credit_card
 
 taint:
+  # Servers without explicit labels default to ["private", "egress"] (fail-closed)
   rules:
     - when_tainted: ["private", "secret_seen"]
       on_target: ["egress"]
-      action: deny # deny | confirm
+      action: deny # deny | confirm (uses MCP elicitation if supported, else deny)
+      exempt_tools:
+        - server: "git"
+          tool: "status"
+        - server: "git"
+          tool: "diff"
 
 servers:
   postgres:
     transport: stdio
-    cmd: ["npx", "-y", "@modelcontextprotocol/server-postgres"]
+    cmd: ["npx", "-y", "@modelcontextprotocol/server-postgres@0.6.2"]
+    env_file: "~/.config/mcp-policyproxy/postgres.env" # 0600 permissions, never in Git
     labels: ["private"]
-    read_only: true
-    deny_tools: ["*_drop*", "*_delete*", "*_write*"]
+    read_only: true # allowlist mode: only allow_tools or pinned readOnlyHint=true
+    allow_tools: ["query"]
+    arg_constraints:
+      - tool: "query"
+        pointer: "/sql"
+        deny_regex: "(?i)\\b(drop|delete|truncate|alter|grant|copy\\s+.*\\s+to\\s+program)\\b"
+  filesystem:
+    transport: stdio
+    cmd: ["npx", "-y", "@modelcontextprotocol/server-filesystem@0.6.2", "/path/to/repo"]
+    labels: ["local"]
+    taint_on:
+      - tool: "read_file"
+        pointer: "/path"
+        path_glob: ["**/.env*", "**/*.pem", "**/.ssh/**"]
+        add_labels: ["private"]
   fetch:
     transport: http
     url: "https://example.com/mcp"
-    protocol: auto # auto-bridge 2025-11-25 <-> 2026-07-28
+    headers:
+      Authorization: "Bearer ${FETCH_MCP_TOKEN}"
+    protocol: auto # supports 2025-11-25 and one-way bridge to 2026-07-28
+    # HTTP upstreams always inherit "egress" automatically
     labels: ["egress"]

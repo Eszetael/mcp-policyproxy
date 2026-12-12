@@ -1,21 +1,27 @@
-# mcp-policyproxy — Technical Specification (v0.1)
+# mcp-policyproxy — Technical Specification (v0.1.1 — Post-Review)
 
-**One-line summary:** Single-binary Rust local MCP firewall, rug-pull lockfile guard, sub-millisecond DLP/taint proxy, hybrid BM25 lazy-loader, and dual-era (`2025-11-25` ↔ `2026-07-28`) protocol bridge — zero Docker, zero Node/Python runtime, MIT/Apache-2.0 dual-licensed.
+**One-line summary:** Single-binary Rust local MCP firewall, rug-pull lockfile guard, deterministic high-confidence DLP & fail-closed taint proxy, hybrid BM25 lazy-loader, and one-way (`2025-11-25` → `2026-07-28`) HTTP bridge — zero Docker, zero Node/Python runtime, MIT/Apache-2.0 dual-licensed.
+
+*Revised after parallel architecture & security reviews by Claude Opus 5.5 and AGY Neon.*
 
 ---
 
-## 1. Problem Statement & Differentiation (December 2026)
+## 1. Threat Model & Non-Goals
 
-Local AI coding clients (Claude Code, Cursor, Windsurf, Claude Desktop, VS Code) face four unresolved pain points when connecting to multiple MCP servers:
-1. **Context Tax & Tool Ceiling:** Loading 4–6 MCP servers injects 30k–55k tokens of JSON schemas upfront and hits Cursor's 40-tool ceiling.
-2. **Lethal Trifecta & Silent Secret Leaks:** An agent that reads a private source (`.env`, Postgres, email, private repo) can exfiltrate secrets/PII via an egress tool (`fetch`, `slack`, `github`) in the same session. Existing local proxies either lack security (`lazy-mcp`, abandoned Jan 2026), are broken on MCP SDK 2.x and fail-open (`lasso-security/mcp-gateway`, abandoned Jan 2026), require Docker (`docker/mcp-gateway`), or are Node.js HITL-only tools (`getcordon`).
-3. **Rug-Pull / Tool Poisoning:** Remote or `npx`-fetched MCP servers can silently alter tool `description` or `inputSchema` after installation to inject hidden prompt instructions.
-4. **Protocol Era Fragmentation:** MCP `2026-07-28` removed stateful sessions (`initialize`/`Mcp-Session-Id`) in favor of stateless `server/discover` + routing headers (`Mcp-Method`, `Mcp-Name`), while Cursor still speaks up to `2025-11-25`.
+### What `mcp-policyproxy` Protects Against
+1. **Malicious or compromised upstream MCP servers** attempting tool poisoning / rug pulls (changing tool descriptions, schemas, titles, prompts, resources, or server `instructions` after install) or unsolicited server→client attacks (`sampling/createMessage`, `elicitation/create`, `roots/list`).
+2. **Prompt-injected LLMs acting through MCP tools** attempting data exfiltration („Lethal Trifecta”: reading private sources/secrets then calling egress tools) or accidental secret leakage / destructive mutations.
+3. **Context tax & fragile local MCP ecosystems** (30k–55k upfront schema tokens, Cursor's 40-tool ceiling, buggy `stdio` servers printing junk to `stdout`, hanging remote HTTP servers, and Cursor `2025-11-25` talking to `2026-07-28` servers).
 
-**Non-goals for v0.1:**
-- Not an enterprise Kubernetes service mesh (leave that to `agentgateway` / `Tyk`).
-- Not a generic file/bash compressor (leave that to `headroom` / `lean-ctx`).
-- Not a managed OAuth broker or SaaS control plane.
+### Explicit Non-Goals (Out of Threat Model & Deferred to v0.2)
+- **Not a sandbox against unrestricted client built-ins or same-UID malware:** If the host client grants the LLM unrestricted `Bash` / `WebFetch` under the same UID, the LLM could bypass MCP entirely. Mitigation: built-in **self-protect rule** blocking upstream MCP tool arguments referencing proxy config/lockfile/audit paths, **no config hot-reload in v0.1**, and documented Claude Code `deny Bash(mcp-policyproxy:*)` setup.
+- **Not a defense against behavioral TOCTOU** where an upstream returns poisoned content with unchanged metadata (mitigated only partially by taint/DLP; documented honestly).
+- **Deferred cleanly to v0.2:**
+  - Inbound Streamable HTTP server (`axum`/`tower`) and reverse bridge (`2026-07-28` client → `2025-11-25` upstream) + `subscriptions/listen` (avoids stateless HTTP session-taint ambiguity in v0.1).
+  - Interactive TTY / out-of-band CLI `approve` flow (impossible safely over `stdio`).
+  - Opt-in PII & loose entropy detectors (`email`, `credit_card`, `pesel`, standalone Shannon entropy).
+  - `lockfile.mode: warn` (v0.1 is strictly `enforce`).
+  - Multi-layer decoding and domain allowlists.
 
 ---
 
@@ -23,84 +29,117 @@ Local AI coding clients (Claude Code, Cursor, Windsurf, Claude Desktop, VS Code)
 
 ```text
 [MCP Client: Cursor / Claude Code / Claude Desktop]
-        │  stdio (newline-delimited JSON-RPC) OR Streamable HTTP (/mcp)
+        │  Inbound stdio ONLY (newline-delimited JSON-RPC 2.0)
         ▼
-┌──────────────────────────────────────────────────────────────────────┐
-│                         mcp-policyproxy                              │
-│  1. Transport & Stdout Sanitizer + Dual-Era Bridge (2025-11-25↔2026) │
-│  2. Lockfile Verifier (mcp-lock.json — SHA-256 canonical schema pin) │
-│  3. Hybrid Lazy-Loader (pinned eager tools + BM25 find_tool/call)    │
-│  4. Policy & Session Taint Engine (policy.yaml — STRICT FAIL-CLOSED) │
-│  5. Bidirectional DLP Engine (<1ms: memchr→Aho-Corasick→entropy→re)  │
-│  6. Reliability Layer (timeouts, circuit-breaker, audit JSONL log)   │
-└──────────────────────────────────────────────────────────────────────┘
-        │  Multiplexed upstream transports (stdio child procs + HTTP)
+┌─────────────────────────────────────────────────────────────────────────┐
+│                            mcp-policyproxy                              │
+│  1. Custom Thin JSON-RPC 2.0 Core (serde_json::Value — lossless)        │
+│  2. Method × Direction Gate (unknown & server→client reqs → DENY)       │
+│  3. Lockfile Verifier (mcp-lock.json — RFC 8785 JCS SHA-256 + re-ser)   │
+│  4. Hybrid BM25 Lazy-Loader (pinned eager + find_tool + call_tool)      │
+│  5. Single Chokepoint: authorize_and_execute(server, tool, args, sess)  │
+│     • Policy ACLs, allowlist read_only, JSON-Pointer arg constraints    │
+│     • Fail-closed Session Taint ("Lethal Trifecta", happens-before)     │
+│     • Bidirectional High-Confidence DLP + per-value HMAC fingerprints   │
+│  6. Outbound Transports: stdio (sanitizer + pg-kill) & HTTP (SSE +      │
+│     one-way 2025-11-25 → 2026-07-28 bridge + half-open circuit breaker) │
+└─────────────────────────────────────────────────────────────────────────┘
+        │  Multiplexed upstreams (remapped JSON-RPC IDs)
         ▼
 [Upstream MCP Servers: postgres, github, fetch, filesystem, ...]
 ```
 
-### Target Crate Stack
-- **Async & HTTP:** `tokio`, `axum`, `tower`, `reqwest` (rustls, zero OpenSSL system dep).
-- **Protocol:** `rmcp` (v3.13+) for typed models where helpful + raw `serde_json::Value` transparent JSON-RPC envelope forwarding so arbitrary unknown tool schemas and dual-era translation never break.
-- **Config & CLI:** `clap` (derive), `serde`, `serde_yml`, `globset` (tool pattern matching).
-- **Security & DLP:** `memchr`, `aho-corasick`, `regex` (linear-time, ReDoS-safe), `sha2` (RFC 8785 / canonical JSON hashing for `mcp-lock.json`).
-- **Observability:** `tracing` (STRICTLY `stderr` only — never touch `stdout` in `stdio` mode), local JSONL audit log (`~/.local/state/mcp-policyproxy/audit.jsonl`).
+### Crate Stack (Audited — Zero RUSTSEC Advisories)
+- **Async & HTTP:** `tokio` (full), `reqwest` (`default-features = false, features = ["rustls-tls-native-roots", "http2", "stream", "json"]` for corporate CAs).
+- **JSON-RPC Core:** Custom thin JSON-RPC 2.0 layer over `serde` + `serde_json::Value` (lossless pass-through of unknown fields, `_meta`, and legacy/new revisions; **do NOT enable `arbitrary_precision`** due to RFC 8785 `f64` conflict). Optional `rmcp` strictly in `[dev-dependencies]` for protocol compliance tests.
+- **Config:** **`serde-saphyr`** (pure Rust, no `unsafe`, panic-free, built-in parsing budget limits; replaces archived/unsound `serde_yml` RUSTSEC-2025-0068), `clap` (derive), `globset` (case-insensitive matching).
+- **Security & DLP:** `memchr`, `aho-corasick`, `regex` (linear-time, ReDoS-safe), `sha2`, `hmac`, `rand`, `unicode-normalization` (NFKC), `base64`, `serde_jcs` (RFC 8785 Canonical JSON).
+- **Lazy-Loader:** Custom code-aware **BM25** (~150 LOC in `src/lazy.rs`; splits `snake_case`/`camelCase`/`kebab-case`/dots, boosts `server`/`name` over `description`).
+- **Observability:** `tracing` + `tracing-subscriber` strictly bound to `std::io::stderr` (`with_ansi(false)` in non-TTY) + `std::panic::set_hook` routing panics to `stderr` ONLY.
 
 ---
 
 ## 3. Feature Specification (MVP v0.1)
 
-### 3.1 Zero-Friction Onboarding (`wrap` / `unwrap`)
-- `mcp-policyproxy wrap --cursor | --claude-code | --claude-desktop | --file <path>`
-  - Creates timestamped backup of the client's MCP config.
-  - Imports upstream server definitions into `policy.yaml` with safe defaults (`on_error: deny`, `dlp: redact`).
-  - Rewrites client config so the client launches a single `mcp-policyproxy run --config ...` entry.
-- `mcp-policyproxy unwrap` restores the backup cleanly.
+### 3.1 Canonical Tool Identity & Single Chokepoint
+- Internal key is strictly `(server_id, tool_name)`.
+- External name exposed to clients: `{server_id}__{tool_name}` (validates MCP charset `[A-Za-z0-9_.-]{1,128}`; rejects Unicode homoglyphs/zero-width characters).
+- Reserved prefix `policyproxy_*`: any upstream tool using this prefix is quarantined immediately.
+- `policyproxy_call_tool` accepts structured `{ "server": "...", "tool": "...", "arguments": {...} }` and rejects recursive calls to `policyproxy_*`.
+- **Single Enforcement Chokepoint:** Both direct `tools/call` and `policyproxy_call_tool` MUST route through one `authorize_and_execute(server, tool, args, session)` function:
+  `self-protect → lockfile check → policy/read_only/arg_constraints → taint check → outbound DLP → upstream call → inbound DLP → taint update (happens-before return) → audit log`.
 
-### 3.2 Fail-Closed Policy Engine (`policy.yaml`)
-- **Invariant:** Any config parse error, detector panic, regex error, lockfile mismatch, or missing rule defaults to **DENY** (strict fail-closed).
-- Per-server rules:
-  - `labels`: arbitrary tags (e.g., `[private]`, `[egress]`, `[prod]`).
-  - `read_only: bool`: blocks mutating tool patterns unless explicitly allowlisted.
-  - `allow_tools` / `deny_tools`: glob patterns (`deny` always beats `allow`).
-  - Argument constraints (v0.1): regex/glob deny rules on stringified tool arguments (e.g., blocking `DROP TABLE`, `--force`, path traversal `..`).
-- Actions: `allow`, `deny`, `redact`, `confirm` (v0.1: `confirm` returns structured MCP error asking user to re-run with explicit one-time local CLI approval token or interactive TTY prompt when available; keep `stdio` deadlock-free!).
+### 3.2 JSON-RPC Method × Direction Matrix (Fail-Closed)
+| Method | Direction | v0.1 Handling |
+| :--- | :--- | :--- |
+| `initialize`, `notifications/initialized` | client → proxy | Handled by proxy; synthesized for `2026-07-28` upstreams; `notifications/initialized` swallowed for `2026-07-28` |
+| `tools/list` | client → proxy | Aggregated after lock verification + quarantine + policy filter (or lazy-loader meta-tools) |
+| `tools/call` | client → proxy | Single chokepoint `authorize_and_execute` |
+| `prompts/list`, `resources/list`, `resources/templates/list` | client → proxy | Filtered through lockfile verification |
+| `prompts/get`, `resources/read` | client → proxy | Policy + inbound DLP + **taint update** on every response |
+| `notifications/cancelled`, `ping` | client → proxy | Forwarded with remapped request IDs |
+| `notifications/tools|prompts|resources/list_changed` | upstream → proxy | **Intercepted** → re-fetch → re-verify lockfile → quarantine changes & rebuild BM25 → forward only if exposed surface changed |
+| `notifications/progress`, `notifications/message` | upstream → proxy | Inbound DLP + taint update → forward |
+| `sampling/createMessage`, `elicitation/create`, `roots/list` | upstream → proxy | **DENY** by default in v0.1 (returns JSON-RPC error `-32601`/`-32001`) |
+| Any unknown method | either | **DENY** (fail-closed) |
 
-### 3.3 Session Taint Tracking („Lethal Trifecta” Guard)
-- Every session maintains an in-memory `HashSet<Label>` of taint labels acquired from tools whose servers were read/invoked.
-- When a tool on a server labeled `private` succeeds (or returns data matching DLP detectors), the session acquires taint `private` (and/or `secret_seen`).
-- Before executing any tool on a server matching `taint.rules[].on_target` (e.g., `egress`), the engine checks active session taints and enforces `deny` or `confirm`.
-- Explicit taint reset only via manual user command (never callable by the LLM!).
+### 3.3 Fail-Closed Policy, `read_only`, & `confirm`
+- **Invariant:** Any config parse error, invalid glob/regex, lockfile mismatch, detector error, or missing rule evaluates to **DENY**.
+- **Self-Protect:** Rejects any upstream tool call whose decoded string arguments reference the proxy's own config, lockfile, env_file, or audit log paths.
+- **`read_only: true` (Allowlist Semantics):** Permits ONLY tools explicitly in `allow_tools` OR carrying `annotations.readOnlyHint == true` **pinned in `mcp-lock.json`** (never trust unpinned upstream annotations). Globs match case-insensitively; `deny_tools` always overrides `allow_tools`.
+- **`arg_constraints` (Tripwire):** Applied per JSON Pointer field (e.g. `/sql`, `/path`) on decoded JSON values (not raw serialized blob), documented explicitly as a secondary tripwire (real boundary is DB read-only roles / taint).
+- **`confirm` Action:** If the connected client declared MCP `elicitation` capability, proxy sends non-blocking `elicitation/create` with timeout (timeout/cancel → `deny`). Otherwise `confirm` degrades strictly to **`deny`** (zero TTY interaction over `stdio`).
 
-### 3.4 Bidirectional Deterministic DLP (<1 ms, ReDoS-Safe)
-- Multi-tier pipeline: `memchr` / `aho-corasick` prefix scan → Shannon entropy check → linear `regex` confirmation.
-- Built-in detectors: AWS (`AKIA`/`ASIA`), GitHub (`ghp_`/`gho_`/`github_pat_`), Slack (`xoxb-`/`xoxp-`/`xoxr-`), OpenAI (`sk-`), Anthropic (`sk-ant-`), Google API keys, Stripe (`sk_live_`), JWTs, generic DB connection URLs with credentials, private key PEM headers, email/PESEL/credit card (Luhn-verified).
-- Modes: `redact` (replaces with `[REDACTED:<detector>:<short_hash>]` preserving correlation without leaking value) or `block` (rejects call/response entirely).
-- Applied to BOTH **tool call arguments** (prevents exfiltration to remote MCPs) AND **tool responses** (prevents secrets entering LLM context).
+### 3.4 Fail-Closed Session Taint Tracking („Lethal Trifecta”)
+- **Session Definition:** In v0.1 (`stdio`), 1 proxy process = 1 session. Taint updates execute atomically *happens-before* returning any response to the client.
+- **Fail-Closed Default Labels:** Any server with omitted/empty `labels` defaults to **`["private", "egress"]`**. Every `transport: http` upstream always inherits `"egress"`.
+- **Taint Acquisition:** Accrues from **every** response from a matching server/tool (including error payloads, `resources/read`, `prompts/get`, and log/progress notifications), UNLESS a secret was fully redacted before reaching the LLM (redacted secret does NOT set `secret_seen`).
+- **Practical Dev-Flow Granularity:** Supports `exempt_tools` (e.g., local `git__status`, `git__diff` not treated as egress) and per-tool `taint_on` rules (e.g., `read_file` matching `**/.env*` or `**/*.pem`), while keeping coarse server-level taint as the safe default.
 
-### 3.5 Rug-Pull / Tool-Poisoning Protection (`mcp-lock.json`)
-- Computes canonical JSON (RFC 8785 JCS) SHA-256 over `{name, description, inputSchema, annotations}` for every upstream tool.
-- `mcp-policyproxy lock init` pins all discovered tools.
-- On runtime `tools/list` (or `server/discover`), any added or modified tool whose hash does not match `mcp-lock.json` is **quarantined (stripped from exposed tools + blocked on `tools/call`)** with a clear diff printed to `stderr` / audit log until user runs `mcp-policyproxy lock update`.
+### 3.5 Extended Lockfile (`mcp-lock.json` — Rug-Pull & Poisoning Guard)
+- **Canonical Hashing:** RFC 8785 JCS (`serde_jcs`) SHA-256. Reject duplicate JSON keys and non-I-JSON numbers (fail-closed).
+- **Forward What You Verified:** Proxy ALWAYS re-serializes the parsed & verified `serde_json::Value` rather than forwarding raw upstream bytes (prevents duplicate-key parser differentials).
+- **Covered Surfaces:**
+  1. Tools: `{name, title, description, inputSchema, outputSchema, annotations, _meta}`
+  2. Server `instructions` (from `InitializeResult` / `server/discover`)
+  3. `prompts/list`, `resources/list`, `resources/templates/list` metadata
+  4. Upstream `cmd` array (warns/flags unpinned `npx -y <pkg>` / `uvx <pkg>` without `@version` during `lock init` and `wrap`).
+- **`lock init` TOFU Hygiene:** Prints full tool descriptions/instructions and flags suspicious markers: Unicode tag characters (`U+E0000..U+E007F`), zero-width/bidi controls, `<IMPORTANT>`, oversized descriptions (>1 KB), URLs, and cross-tool references.
+- **Runtime Enforcement:** Strictly `enforce` in v0.1. Any unpinned or modified item is quarantined (removed from `tools/list` and BM25 index; blocked on `tools/call`) with a clear diff logged to `stderr` and `audit.jsonl`.
 
-### 3.6 Hybrid Lazy-Loader (Optional, On by Default for >15 Tools)
-- Exposes:
-  1. Explicitly pinned `pin_tools` (eager, full schema).
-  2. `policyproxy_find_tool(query, limit)` — local in-memory BM25 search over indexed `{server, name, description, param_names}` returning compact tool signatures + schemas on demand.
-  3. `policyproxy_call_tool(tool_id, arguments)` — executes the discovered tool through the full Policy + Taint + DLP + Lockfile pipeline.
-- Tracks exact estimated tokens saved (raw upstream `tools/list` byte/token size vs exposed payload) for `mcp-policyproxy stats`.
+### 3.6 Bidirectional High-Confidence DLP
+- **Pipeline:** `memchr` / `aho-corasick` prefix pre-filter → targeted linear `regex` confirmation (ReDoS-immune).
+- **v0.1 Default Detectors (High-Confidence Only — Zero Code False Positives):**
+  - `aws` (`AKIA`/`ASIA` + 16 alnum), `github` (`ghp_`/`gho_`/`github_pat_`), `slack_xox` (`xox[bpr]-`), `anthropic` (`sk-ant-`), `openai_proj` (`sk-proj-`), `stripe` (`sk_live_`/`rk_live_`), `private_key` (PEM block body), `db_url` (non-localhost URI with embedded password).
+  - *(Excluded from defaults in v0.1: generic `sk-`, `email`, `credit_card`, `pesel`, loose entropy — deferred to opt-in / v0.2.)*
+- **Keyed HMAC Redaction:** Replaces matches with `[REDACTED:<detector>:<hmac8>]` using a random per-session HMAC-SHA256 key (prevents offline brute-force oracle).
+- **Inbound vs Outbound:**
+  - Inbound (tool responses): configurable `taint_only` (safe for file edits — never corrupts source files) or `redact` (high-confidence secrets only).
+  - Outbound (tool arguments): scans decoded JSON strings & keys with NFKC normalization + zero-width stripping + 1-layer URL/base64 decode for candidates ≥20 chars + **per-value HMAC fingerprints** of secrets previously seen in responses.
+- **Latency & Size Budget:** Explicit `max_scan_bytes` (default `2 MiB`). Payloads exceeding `max_scan_bytes` automatically taint `secret_seen` without unbounded scanning.
 
-### 3.7 Protocol Hardening & Dual-Era Bridge
-- **Stdout Sanitizer:** Child `stdio` servers often leak stray non-JSON log lines to `stdout`. Proxy reads line-by-line, validates JSON-RPC framing, routes stray lines to `stderr` with `[child-stdout-junk]` prefix instead of crashing the client.
-- **Circuit Breaker & Timeouts:** Per-server timeout (`timeout_ms`) + failure counter (`failures` -> open circuit for `cooldown_s`) so a hanging remote MCP never stalls an agent loop.
-- **Dual-Era Bridge (`2025-11-25` ↔ `2026-07-28`):**
-  - Translates stateful `initialize`/`initialized` client handshakes to `server/discover` for `2026-07-28` upstreams (synthesizing legacy `InitializeResult`).
-  - Translates stateless `2026-07-28` client requests (`Mcp-Method`/`Mcp-Name` headers) to stateful sessions (`Mcp-Session-Id` managed per upstream) for `2025-11-25` upstreams.
-- **Local Stats (`mcp-policyproxy stats`):** Reads JSONL audit log and prints: total calls, blocked calls (policy / taint / rug-pull), secrets redacted, and estimated prompt tokens saved via lazy-loading.
+### 3.7 Hybrid BM25 Lazy-Loader & Honest `stats`
+- `lazy_loading.mode: auto | always | off` (`auto` activates when total verified tools > `threshold_tools` [default 15]; users on Claude Code with native Tool Search can set `off`).
+- Exposed surface when active:
+  1. `pin_tools` (explicitly pinned eager tools with full schema).
+  2. `policyproxy_find_tool(query, limit?)` — `description` includes compact connected-server summary (`Connected servers: postgres (2 tools), ...`), searches ONLY verified & allowed tools via code-aware BM25, returns **full `inputSchema`** for top-K (default 5, max 10).
+  3. `policyproxy_call_tool(server, tool, arguments)` — routes through single chokepoint `authorize_and_execute`.
+- **Honest `stats`:** Reports from `audit.jsonl` (created `0600`, zero plaintext secrets): total calls, blocked calls (policy / taint / rug-pull / method), secrets redacted, **Upfront Context Saved**, and **Net Tokens Saved** (`upfront_saved - find_tool_overhead`, heuristic `~4 chars/token`).
+
+### 3.8 Outbound Transports, Hygiene & One-Way Bridge
+- **Outbound `stdio`:** Line-delimited reader with **16 MiB max frame limit** (fail-closed on overflow). Sanitizer requires valid JSON object containing `"jsonrpc": "2.0"` + valid request/response/notification shape; stray lines & non-RPC JSON logs (`pino`/`bunyan`) route to `stderr` as `[child-stdout-junk:<server>]`. Dedicated background task drains child `stderr` (prevents pipe deadlock). Unix child processes spawn in own process group (`process_group(0)`) with `killpg` on shutdown + `kill_on_drop(true)`.
+- **Outbound Streamable HTTP:** Supports both `2025-11-25` (stateful `Mcp-Session-Id`, `application/json` AND `text/event-stream` SSE responses) and **one-way bridge to `2026-07-28`** (`server/discover` → synthesized `2025-11-25` `InitializeResult`, swallow `notifications/initialized`, inject `_meta` protocol version, rewrite `Mcp-Method`/`Mcp-Name` headers **after** stripping `server__` namespace).
+- **Circuit Breaker:** Separate timeouts (`list_timeout_ms: 5000`, `call_timeout_ms: 15000`). Trips ONLY on transport/HTTP 5xx/timeout/crash (never on JSON-RPC application errors or policy denials). Implements **`half-open`** single-probe recovery after `cooldown_s`.
+
+### 3.9 Safe `wrap` / `unwrap`
+- Supports `--cursor` (`~/.cursor/mcp.json`, `.cursor/mcp.json`), `--claude-code` (`~/.claude.json` preserving top-level + `projects["<path>"].mcpServers` and all unknown keys; `.mcp.json`), `--claude-desktop`, and `--file <path>`.
+- **Zero Plaintext Secret Leakage:** Emits `${ENV_VAR}` references in `policy.yaml` + optional `env_file` written with `0600` permissions outside Git repos. Supports `env`, `headers`, `cwd` per server.
+- **IDE-Managed OAuth Safety:** Detects remote HTTP MCP servers without static `Authorization` headers and **skips them with a warning** instead of breaking IDE-managed OAuth 2.1/PKCE.
+- Atomic writes (`tmp` + `rename`), timestamped backups, idempotent (detects already-wrapped configs), and edit-check before `unwrap`.
 
 ---
 
-## 4. Proposed Workspace Layout
+## 4. Workspace Layout
 
 ```text
 mcp-policyproxy/
@@ -109,33 +148,41 @@ mcp-policyproxy/
 ├── policy.example.yaml
 ├── src/
 │   ├── main.rs            # CLI (clap): run, wrap, unwrap, lock, stats
-│   ├── config.rs          # policy.yaml parsing + fail-closed validation
-│   ├── lockfile.rs        # RFC 8785 canonical JSON + SHA-256 pinning + diff
-│   ├── policy.rs          # ACLs, read_only, glob matching, arg constraints
-│   ├── taint.rs           # Session taint graph & Lethal Trifecta rules
-│   ├── dlp.rs             # Aho-Corasick + Shannon entropy + regex redactor
-│   ├── lazy.rs            # In-memory BM25 index + hybrid find_tool/call_tool
-│   ├── bridge.rs          # Dual-era 2025-11-25 <-> 2026-07-28 translator
+│   ├── protocol.rs        # JSON-RPC 2.0 envelope, canonical (server, tool), ID remap
+│   ├── config.rs          # serde-saphyr policy.yaml + fail-closed validation + self-protect
+│   ├── session.rs         # Session state: taint labels, secret HMACs, active catalog
+│   ├── lockfile.rs        # serde_jcs RFC 8785 + SHA-256 pinning + TOFU flags + diff
+│   ├── policy.rs          # ACLs, allowlist read_only, JSON Pointer arg_constraints
+│   ├── taint.rs           # Lethal Trifecta rules, per-tool taint_on & exempt_tools
+│   ├── dlp.rs             # memchr/Aho-Corasick/regex high-confidence redactor + HMAC
+│   ├── lazy.rs            # Code-aware BM25 (~150 LOC) + find_tool/call_tool
+│   ├── bridge.rs          # One-way 2025-11-25 -> 2026-07-28 HTTP translator
+│   ├── upstream.rs        # Upstream manager: stdio lifecycle (pg-kill) + HTTP + CB
 │   ├── transport/
-│   │   ├── stdio.rs       # Framing + child stdout sanitizer
-│   │   └── http.rs        # Streamable HTTP client/server + circuit breaker
-│   ├── proxy.rs           # Core request/response orchestration pipeline
-│   ├── wrap.rs            # Safe config importer/backup for Cursor/Claude
-│   └── audit.rs           # Local JSONL audit logger + stats aggregator
+│   │   ├── stdio.rs       # 16 MiB framed reader + "jsonrpc":"2.0" sanitizer + stderr drain
+│   │   └── http.rs        # reqwest rustls-native-roots + SSE parser + half-open CB
+│   ├── proxy.rs           # Method matrix + single chokepoint authorize_and_execute
+│   ├── wrap.rs            # Safe atomic wrap/unwrap for Cursor/Claude + OAuth skip
+│   └── audit.rs           # 0600 JSONL audit log (no plaintext secrets) + Net stats
+├── benches/
+│   └── dlp_bench.rs       # Criterion p50/p99 latency (1KB/16KB/128KB + ReDoS input)
 └── tests/
-    ├── dlp_tests.rs
-    ├── taint_tests.rs
-    ├── lockfile_tests.rs
-    ├── bridge_tests.rs
-    └── e2e_proxy_tests.rs # Mock stdio & HTTP MCP servers (incl. rug-pull & junk stdout)
+    ├── e2e_stdio_hygiene.rs
+    ├── e2e_rug_pull_lockfile.rs
+    ├── e2e_taint_dlp.rs
+    ├── e2e_http_bridge_sse.rs
+    └── e2e_wrap_unwrap.rs
 ```
 
 ---
 
-## 5. Open Design Questions for Reviewers
+## 5. Verification & Launch Benchmark Criteria (v0.1 Done Means)
 
-1. **Scope vs Ship Speed:** Is including ALL of (Policy + Taint + DLP + Lockfile + Hybrid Lazy-Loader + Dual-Era Bridge) in v0.1 too ambitious, or should Dual-Era HTTP Bridge or `confirm` interactive flow be cleanly staged into v0.2?
-2. **DLP False Positives & Encoding Bypasses:** How should we handle base64/URL-encoded secrets and avoid breaking legitimate code snippets/UUIDs/test fixtures (like `lean-ctx`'s `printf` redaction bug)?
-3. **Taint Granularity & Practical UX:** Session-wide taint (`private` → blocks all `egress`) can cause friction in real coding workflows (reading `.env` once blocks `git`/`fetch` for the whole session). What is the cleanest, bypass-resistant UX (e.g., per-value taint tokens, explicit scoped unblock, or read-path allowlists)?
-4. **`rmcp` vs Custom JSON-RPC Core:** Should the proxy core avoid `rmcp` server macros entirely and operate on a thin typed JSON-RPC 2.0 layer so dual-era (`2025-11-25` ↔ `2026-07-28`) and arbitrary unknown fields survive untouched?
-5. **Security Boundary of `policyproxy_call_tool`:** Any subtle ways an LLM could bypass `deny_tools`, `read_only`, or `mcp-lock.json` via the lazy-loader meta-tools or JSON Schema tricks?
+1. `cargo test` passes 100% offline in <10s, covering all 5 E2E suites:
+   - **Stdout Sanitizer & Process Hygiene** (banners, non-RPC JSON logs, 16 MiB cap, zero zombie processes).
+   - **Live Rug-Pull Quarantine** (`lock init` → mutate `description`/`title`/`instructions` + `list_changed` → removed from `tools/list` & `find_tool`, denied on `tools/call` & `policyproxy_call_tool`).
+   - **Lethal Trifecta + Bidirectional DLP** (fake `AKIA`/`ghp_`/`xoxb-` redaction + taint block via both direct & `call_tool` + zero false positives on UUIDs, SHA-256, `printf`, git logs).
+   - **One-Way HTTP Bridge + SSE + Circuit Breaker** (client `2025-11-25` ↔ mock `2026-07-28` enforcing `server/discover`, `_meta`, exact `Mcp-Method`/`Mcp-Name`, SSE response, 3× timeout → open → half-open recovery).
+   - **`wrap`/`unwrap` Round-Trip** (realistic `~/.claude.json` with `projects`, unknown keys, secret env vars → `0600` env_file, OAuth server skipped cleanly, lossless restore).
+2. `cargo clippy --all-targets -- -D warnings` clean; zero `unsafe` code; zero advisories.
+3. Reproducible `criterion` benchmark (`benches/dlp_bench.rs`) proving `<1 ms` DLP p99 on typical payloads and ReDoS immunity.
