@@ -139,9 +139,18 @@ pub fn canonical_protected_paths(paths: &[String]) -> Vec<String> {
             push_unique(&mut needles, name);
         }
         if let Some(parent) = canonical.parent() {
-            let parent = parent.to_string_lossy().to_string();
-            if parent.len() > 1 {
-                push_unique(&mut needles, &parent);
+            // Only treat a *dedicated* config directory as protected. Adding
+            // an arbitrary parent (a project root, $HOME or /tmp) would block
+            // every legitimate file read next to policy.yaml.
+            let dedicated = parent
+                .file_name()
+                .and_then(|value| value.to_str())
+                .is_some_and(|name| name == "mcp-policyproxy");
+            if dedicated {
+                let parent = parent.to_string_lossy().to_string();
+                if parent.len() > 1 {
+                    push_unique(&mut needles, &parent);
+                }
             }
         }
         push_unique(&mut needles, &normalize_path(&expanded));
@@ -159,30 +168,31 @@ fn push_unique(needles: &mut Vec<String>, value: &str) {
 /// normalized form with zero-width controls removed, a percent-decoded
 /// variant and one base64-decoded variant (payloads >= 20 chars).
 pub fn decoded_candidates(value: &str) -> Vec<String> {
-    let mut candidates = vec![value.to_owned()];
-    let normalized = crate::dlp::normalize(value);
-    if normalized != value {
-        candidates.push(normalized);
-    }
+    use std::collections::HashSet;
+
+    let mut candidates = Vec::new();
+    let mut seen = HashSet::<String>::new();
+    let mut push = |candidate: String, candidates: &mut Vec<String>| {
+        if seen.insert(candidate.clone()) {
+            candidates.push(candidate);
+        }
+    };
+    push(value.to_owned(), &mut candidates);
+    push(crate::dlp::normalize(value), &mut candidates);
     let decoded = urlencoding::decode(value).unwrap_or(Cow::Borrowed(value));
-    let decoded = crate::dlp::normalize(&decoded);
-    if !candidates.iter().any(|candidate| candidate == &decoded) {
-        candidates.push(decoded);
-    }
+    push(crate::dlp::normalize(&decoded), &mut candidates);
     if value.len() >= 20 {
         use base64::Engine;
         for engine in [
             &base64::engine::general_purpose::STANDARD,
+            &base64::engine::general_purpose::STANDARD_NO_PAD,
             &base64::engine::general_purpose::URL_SAFE,
             &base64::engine::general_purpose::URL_SAFE_NO_PAD,
         ] {
             if let Ok(bytes) = engine.decode(value)
                 && let Ok(text) = String::from_utf8(bytes)
             {
-                let text = crate::dlp::normalize(&text);
-                if !candidates.iter().any(|candidate| candidate == &text) {
-                    candidates.push(text);
-                }
+                push(crate::dlp::normalize(&text), &mut candidates);
                 break;
             }
         }

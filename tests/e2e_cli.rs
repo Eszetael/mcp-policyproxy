@@ -5,8 +5,11 @@ use serde_json::{Value, json};
 use std::{
     fs,
     io::Write,
-    path::Path,
     process::{Command, Stdio},
+};
+#[cfg(unix)]
+use std::{
+    path::Path,
     time::{Duration, Instant},
 };
 
@@ -196,6 +199,7 @@ fn wrap_unwrap_round_trip_emits_single_proxy_entry() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn run_proxy_exits_on_sigterm_and_reaps_children() {
     let dir = tempfile::tempdir().unwrap();
@@ -248,6 +252,7 @@ async fn run_proxy_exits_on_sigterm_and_reaps_children() {
     assert!(status.success(), "SIGTERM shutdown must exit 0: {status:?}");
 }
 
+#[cfg(unix)]
 async fn wait_for_file(path: &Path, timeout: Duration) -> bool {
     let start = Instant::now();
     while start.elapsed() < timeout {

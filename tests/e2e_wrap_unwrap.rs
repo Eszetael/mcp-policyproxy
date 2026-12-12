@@ -179,16 +179,39 @@ fn unrelated_root_edits_do_not_block_unwrap_and_round_trip_repeats() {
     let original_bytes = serde_json::to_vec(&original).unwrap();
     fs::write(&config, &original_bytes).unwrap();
     wrap::wrap(&config, &policy, &env).unwrap();
-    // The IDE rewriting history/project metadata must not break unwrap.
+    // The IDE rewriting history/settings AND adding a brand new project after
+    // wrap must survive unwrap (only the rewrapped mcpServers are restored).
     let mut wrapped: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
     wrapped["history"] = serde_json::json!([{"item":"new"}]);
+    wrapped["settings"] = serde_json::json!({"theme":"dark"});
+    wrapped["projects"]["new-project"] = serde_json::json!({
+        "mcpServers":{"srv":{"command":"node"}},
+        "projectSetting":1
+    });
     fs::write(&config, serde_json::to_vec(&wrapped).unwrap()).unwrap();
     wrap::unwrap(&config).unwrap();
-    assert_eq!(fs::read(&config).unwrap(), original_bytes);
-    // The .bak removed on unwrap lets wrap run again.
+    let restored: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    assert_eq!(restored["history"], serde_json::json!([{"item":"new"}]));
+    assert_eq!(restored["settings"]["theme"], "dark");
+    assert_eq!(
+        restored["projects"]["new-project"]["mcpServers"]["srv"]["command"],
+        "node"
+    );
+    assert_eq!(restored["projects"]["new-project"]["projectSetting"], 1);
+    assert_eq!(restored["mcpServers"], original["mcpServers"]);
+    for marker in [
+        "__mcp_policyproxy_wrapped",
+        "__mcp_policyproxy_integrity",
+        "__mcp_policyproxy_surface",
+    ] {
+        assert!(restored.get(marker).is_none(), "{marker} left behind");
+    }
+    // The .bak removed on unwrap lets wrap run again and round-trip cleanly.
     wrap::wrap(&config, &policy, &env).unwrap();
     wrap::unwrap(&config).unwrap();
-    assert_eq!(fs::read(&config).unwrap(), original_bytes);
+    let after: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    assert_eq!(after["history"], serde_json::json!([{"item":"new"}]));
+    assert_eq!(after["mcpServers"], original["mcpServers"]);
 }
 
 #[test]

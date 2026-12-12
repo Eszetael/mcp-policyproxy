@@ -354,11 +354,10 @@ impl UpstreamManager {
         for (key, value) in &config.env {
             command.env(key, resolve_env(value, &file_vars)?);
         }
-        for (key, value) in &file_vars {
-            if !config.env.contains_key(key) {
-                command.env(key, value);
-            }
-        }
+        // Never inject every env_file variable into every child: multiple
+        // servers may share one wrap-generated secrets file, and Server A
+        // must not receive Server B's credentials. Only explicitly declared
+        // `config.env` entries (resolved against the file) are passed.
         if let Some(cwd) = &config.cwd {
             command.current_dir(cwd);
         }

@@ -316,26 +316,32 @@ fn detect_all(input: &str, enabled: &[String]) -> Vec<Detection> {
 /// normalized original; later entries are whole-string URL/base64 decodes and
 /// long base64-looking tokens (for JSON fields such as `{"data":"..."}`).
 pub fn decoded_candidates(input: &str) -> Vec<String> {
-    let mut candidates = vec![normalize(input)];
+    use std::collections::HashSet;
+
+    let mut candidates = Vec::new();
+    let mut seen = HashSet::<String>::new();
+    let normalized = normalize(input);
+    seen.insert(normalized.clone());
+    candidates.push(normalized);
+    let mut push = |candidate: String| {
+        if seen.insert(candidate.clone()) {
+            candidates.push(candidate);
+        }
+    };
     let percent_decoded = urlencoding::decode(input).unwrap_or(Cow::Borrowed(input));
-    let percent_decoded = normalize(&percent_decoded);
-    if !candidates.contains(&percent_decoded) {
-        candidates.push(percent_decoded);
-    }
+    push(normalize(&percent_decoded));
     if input.len() >= 20 {
         use base64::Engine;
         for engine in [
             &base64::engine::general_purpose::STANDARD,
+            &base64::engine::general_purpose::STANDARD_NO_PAD,
             &base64::engine::general_purpose::URL_SAFE,
             &base64::engine::general_purpose::URL_SAFE_NO_PAD,
         ] {
             if let Ok(bytes) = engine.decode(input)
                 && let Ok(text) = std::str::from_utf8(&bytes)
             {
-                let decoded = normalize(text);
-                if !candidates.contains(&decoded) {
-                    candidates.push(decoded);
-                }
+                push(normalize(text));
                 break;
             }
         }
@@ -344,16 +350,14 @@ pub fn decoded_candidates(input: &str) -> Vec<String> {
         use base64::Engine;
         for engine in [
             &base64::engine::general_purpose::STANDARD,
+            &base64::engine::general_purpose::STANDARD_NO_PAD,
             &base64::engine::general_purpose::URL_SAFE,
             &base64::engine::general_purpose::URL_SAFE_NO_PAD,
         ] {
             if let Ok(bytes) = engine.decode(token)
                 && let Ok(text) = std::str::from_utf8(&bytes)
             {
-                let decoded = normalize(text);
-                if !candidates.contains(&decoded) {
-                    candidates.push(decoded);
-                }
+                push(normalize(text));
                 break;
             }
         }

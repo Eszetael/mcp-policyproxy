@@ -135,6 +135,10 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
                 for warning in result.warnings {
                     eprintln!("warning: {warning}");
                 }
+                eprintln!(
+                    "next: run mcp-policyproxy lock init --config {}",
+                    result.policy_path.display()
+                );
             }
             Ok(())
         }
@@ -345,12 +349,13 @@ async fn lock_init(config_path: PathBuf) -> Result<(), String> {
     } else {
         config.lockfile.path.clone()
     };
-    let upstreams = UpstreamManager::with_options(
+    let mut upstreams = UpstreamManager::with_options(
         config.defaults.list_timeout_ms,
         config.defaults.call_timeout_ms,
         config.defaults.circuit_breaker.failures,
         config.defaults.circuit_breaker.cooldown_s,
     );
+    upstreams.set_max_frame_bytes(config.defaults.max_frame_bytes);
     let mut lockfile = Lockfile {
         version: 1,
         ..Lockfile::default()

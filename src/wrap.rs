@@ -6,6 +6,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+const WRAPPED_MARKER: &str = "__mcp_policyproxy_wrapped";
+const INTEGRITY_MARKER: &str = "__mcp_policyproxy_integrity";
+const SURFACE_MARKER: &str = "__mcp_policyproxy_surface";
+
 #[derive(Debug)]
 pub struct WrapResult {
     pub policy_path: PathBuf,
@@ -21,11 +25,7 @@ pub fn wrap(path: &Path, policy_path: &Path, env_path: &Path) -> Result<WrapResu
     let bytes = fs::read(path).map_err(|e| e.to_string())?;
     let mut document: Value =
         serde_json::from_slice(&bytes).map_err(|e| format!("config must be JSON: {e}"))?;
-    if document
-        .get("__mcp_policyproxy_wrapped")
-        .and_then(Value::as_bool)
-        == Some(true)
-    {
+    if document.get(WRAPPED_MARKER).and_then(Value::as_bool) == Some(true) {
         return Err("configuration is already wrapped".into());
     }
     let backup = backup_path(path);
@@ -42,6 +42,7 @@ pub fn wrap(path: &Path, policy_path: &Path, env_path: &Path) -> Result<WrapResu
     let mut skipped_oauth = Vec::new();
     let mut warnings = env_warning.into_iter().collect::<Vec<_>>();
     let mut generated = Vec::new();
+    let mut rewritten_locations = Vec::new();
     for (location, namespace, servers) in server_maps {
         let namespace_hash = format!("{:x}", Sha256::digest(namespace.as_bytes()));
         let project_policy = if namespace == "global" {
@@ -171,6 +172,11 @@ pub fn wrap(path: &Path, policy_path: &Path, env_path: &Path) -> Result<WrapResu
             ));
         }
         set_at_path(&mut document, &location, Value::Object(replacements))?;
+        if wrapped_any {
+            rewritten_locations.push(Value::Array(
+                location.iter().cloned().map(Value::String).collect(),
+            ));
+        }
     }
 
     let policy_paths = generated
@@ -190,21 +196,21 @@ pub fn wrap(path: &Path, policy_path: &Path, env_path: &Path) -> Result<WrapResu
         Some(0o600),
     )?;
     write_atomic_mode(&backup, &bytes, Some(0o600))?;
-    document
-        .as_object_mut()
-        .ok_or("config root must be object")?
-        .insert("__mcp_policyproxy_wrapped".into(), Value::Bool(true));
-    // Integrity covers only the `mcpServers` sections we rewrote. Hashing the
-    // whole file would break `unwrap` as soon as the IDE (e.g. Claude Code)
-    // touches unrelated keys such as history or project metadata.
+    {
+        let object = document
+            .as_object_mut()
+            .ok_or("config root must be object")?;
+        object.insert(WRAPPED_MARKER.into(), Value::Bool(true));
+        object.insert(SURFACE_MARKER.into(), Value::Array(rewritten_locations));
+    }
+    // Integrity covers only the `mcpServers` namespaces we rewrote. Hashing
+    // the whole file would break `unwrap` as soon as the IDE (e.g. Claude
+    // Code) touches unrelated keys or adds a new project.
     let integrity = hash_wrapped_surface(&document)?;
     document
         .as_object_mut()
         .ok_or("config root must be object")?
-        .insert(
-            "__mcp_policyproxy_integrity".into(),
-            Value::String(integrity),
-        );
+        .insert(INTEGRITY_MARKER.into(), Value::String(integrity));
     write_atomic(
         path,
         &serde_json::to_vec_pretty(&document).map_err(|e| e.to_string())?,
@@ -221,30 +227,54 @@ pub fn wrap(path: &Path, policy_path: &Path, env_path: &Path) -> Result<WrapResu
 pub fn unwrap(path: &Path) -> Result<(), String> {
     let bytes = fs::read(path).map_err(|e| e.to_string())?;
     let mut document: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-    if document
-        .get("__mcp_policyproxy_wrapped")
-        .and_then(Value::as_bool)
-        != Some(true)
-    {
+    if document.get(WRAPPED_MARKER).and_then(Value::as_bool) != Some(true) {
         return Err("configuration is not wrapped".into());
     }
     let expected = document
-        .get("__mcp_policyproxy_integrity")
+        .get(INTEGRITY_MARKER)
         .and_then(Value::as_str)
         .ok_or("missing wrap integrity marker")?
         .to_owned();
-    let object = document
+    let locations = surface_locations(&document)?;
+    document
         .as_object_mut()
-        .ok_or("config root must be object")?;
-    object.remove("__mcp_policyproxy_integrity");
+        .ok_or("config root must be object")?
+        .remove(INTEGRITY_MARKER);
     let actual = hash_wrapped_surface(&document)?;
     if actual != expected {
         return Err("wrapped configuration was edited; refusing unwrap".into());
     }
     let backup = backup_path(path);
-    let original = fs::read(&backup).map_err(|e| format!("read backup: {e}"))?;
-    let _: Value = serde_json::from_slice(&original).map_err(|_| "invalid configuration backup")?;
-    write_atomic(path, &original)?;
+    let original_bytes = fs::read(&backup).map_err(|e| format!("read backup: {e}"))?;
+    let original: Value =
+        serde_json::from_slice(&original_bytes).map_err(|_| "invalid configuration backup")?;
+    // Restore ONLY the namespaces wrap rewrote, into the CURRENT file. Any
+    // newer IDE state written after wrap (history, settings, newly added
+    // projects) is preserved.
+    for location in &locations {
+        let Some(restored) = get_at_path(&original, location).cloned() else {
+            continue;
+        };
+        // For `projects[<p>].mcpServers`, only restore while the project
+        // object still exists; never resurrect a project the IDE deleted.
+        if location.len() > 1 {
+            let parent = &location[..location.len() - 1];
+            if get_at_path(&document, parent).is_none() {
+                continue;
+            }
+        }
+        set_at_path(&mut document, location, restored)?;
+    }
+    let object = document
+        .as_object_mut()
+        .ok_or("config root must be object")?;
+    object.remove(WRAPPED_MARKER);
+    object.remove(SURFACE_MARKER);
+    object.remove(INTEGRITY_MARKER);
+    write_atomic(
+        path,
+        &serde_json::to_vec_pretty(&document).map_err(|e| e.to_string())?,
+    )?;
     // Remove the backup after a successful restore so a later
     // `wrap -> unwrap -> wrap` cycle does not fail with "backup already
     // exists". Failed unwraps keep it for manual recovery.
@@ -395,22 +425,51 @@ fn hash_document(document: &Value) -> Result<String, String> {
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
-/// Canonical hash over only the `mcpServers` sections that `wrap` rewrote.
+/// Canonical hash over only the `mcpServers` namespaces that `wrap` rewrote.
 fn hash_wrapped_surface(document: &Value) -> Result<String, String> {
+    let locations = surface_locations(document)?;
     let mut surface = Map::new();
-    if let Some(servers) = document.get("mcpServers") {
-        surface.insert("mcpServers".into(), servers.clone());
-    }
-    if let Some(projects) = document.get("projects").and_then(Value::as_object) {
-        let mut project_servers = Map::new();
-        for (project, value) in projects {
-            if let Some(servers) = value.get("mcpServers") {
-                project_servers.insert(project.clone(), servers.clone());
-            }
+    for location in locations {
+        if let Some(value) = get_at_path(document, &location) {
+            surface.insert(location.join("\u{1f}"), value.clone());
         }
-        surface.insert("projects".into(), Value::Object(project_servers));
     }
     hash_document(&Value::Object(surface))
+}
+
+/// Namespaces recorded by `wrap` (a marker array of `["projects", p, "mcpServers"]`
+/// or `["mcpServers"]` path segments).
+fn surface_locations(document: &Value) -> Result<Vec<Vec<String>>, String> {
+    let entries = document
+        .get(SURFACE_MARKER)
+        .and_then(Value::as_array)
+        .ok_or("missing wrap surface marker")?;
+    let mut locations = Vec::new();
+    for entry in entries {
+        let Some(segments) = entry.as_array() else {
+            return Err("invalid wrap surface marker".into());
+        };
+        let mut location = Vec::new();
+        for segment in segments {
+            let Some(segment) = segment.as_str() else {
+                return Err("invalid wrap surface marker".into());
+            };
+            location.push(segment.to_owned());
+        }
+        if location.is_empty() {
+            return Err("invalid wrap surface marker".into());
+        }
+        locations.push(location);
+    }
+    Ok(locations)
+}
+
+fn get_at_path<'a>(document: &'a Value, path: &[String]) -> Option<&'a Value> {
+    let mut cursor = document;
+    for segment in path {
+        cursor = cursor.get(segment)?;
+    }
+    Some(cursor)
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {

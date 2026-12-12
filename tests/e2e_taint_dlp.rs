@@ -572,6 +572,151 @@ async fn confirm_requires_accept_and_approved_true() {
     );
 }
 
+#[tokio::test]
+async fn self_protect_does_not_block_the_project_directory() {
+    let secrets_dir =
+        std::env::temp_dir().join(format!("mcp-policyproxy-protect-{}", std::process::id()));
+    std::fs::create_dir_all(&secrets_dir).unwrap();
+    let secrets = secrets_dir.join("secrets.json");
+    std::fs::write(&secrets, b"{}").unwrap();
+    let harness = harness(|config| {
+        config.servers.get_mut("mock").unwrap().env_file = Some(secrets.clone());
+    });
+    let dir = harness
+        .proxy
+        .audit
+        .path()
+        .parent()
+        .expect("tempdir")
+        .to_path_buf();
+    // A normal file in the SAME directory as policy.yaml must be allowed.
+    let allowed = call(
+        &harness.proxy,
+        "read_file",
+        json!({"path": dir.join("src/main.rs").to_string_lossy()}),
+    )
+    .await;
+    assert_eq!(allowed["result"]["content"][0]["text"], "ok", "{allowed:?}");
+    // The proxy's own files remain protected by full path, filename and (for
+    // a dedicated config dir) directory.
+    for protected in [
+        "policy.yaml",
+        "mcp-lock.json",
+        "secrets.json",
+        "audit.jsonl",
+    ] {
+        let denied = call(
+            &harness.proxy,
+            "read_file",
+            json!({"path": dir.join(protected).to_string_lossy()}),
+        )
+        .await;
+        assert_eq!(denied["error"]["code"], -32001, "{protected}: {denied:?}");
+        assert!(
+            denied["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("self-protect"),
+            "{protected}: {denied:?}"
+        );
+    }
+    let _ = std::fs::remove_file(&secrets);
+    let _ = std::fs::remove_dir(&secrets_dir);
+}
+
+#[tokio::test]
+async fn lazy_meta_tools_are_rejected_when_lazy_loading_is_off() {
+    let harness = harness(|config| {
+        config.lazy_loading.mode = "off".into();
+    });
+    let found = harness
+        .proxy
+        .handle(json!({
+            "jsonrpc":"2.0","id":40,"method":"tools/call",
+            "params":{"name":"policyproxy_find_tool","arguments":{"query":"echo"}}
+        }))
+        .await;
+    assert_eq!(found[0]["error"]["code"], -32602, "{found:?}");
+    let called = harness
+        .proxy
+        .handle(json!({
+            "jsonrpc":"2.0","id":41,"method":"tools/call",
+            "params":{"name":"policyproxy_call_tool","arguments":{"server":"mock","tool":"echo","arguments":{}}}
+        }))
+        .await;
+    assert_eq!(called[0]["error"]["code"], -32602, "{called:?}");
+}
+
+#[tokio::test]
+async fn read_surface_confirm_requires_explicit_approval() {
+    async fn run(approved: Option<bool>) -> Value {
+        let harness = harness(|config| {
+            config.servers.get_mut("mock").unwrap().labels =
+                vec!["private".into(), "egress".into()];
+            config.taint.rules = vec![TaintRule {
+                when_tainted: vec!["private".into()],
+                on_target: vec!["egress".into()],
+                action: "confirm".into(),
+                exempt_tools: Vec::new(),
+            }];
+            config.defaults.call_timeout_ms = 1_000;
+        });
+        let Harness {
+            _dir, mut proxy, ..
+        } = harness;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let client = ClientRpc::new(tx);
+        proxy.client_rpc = Some(Arc::clone(&client));
+        proxy
+            .handle(json!({
+                "jsonrpc":"2.0","id":1,"method":"initialize",
+                "params":{"protocolVersion":"2025-11-25","capabilities":{"elicitation":{}}}
+            }))
+            .await;
+        proxy.session.lock().await.labels.insert("private".into());
+        let responder = tokio::spawn(async move {
+            let request = rx.recv().await.expect("elicitation request");
+            let reply = match approved {
+                Some(value) => json!({
+                    "jsonrpc":"2.0","id":request["id"],
+                    "result":{"action":"accept","content":{"approved":value}}
+                }),
+                None => json!({
+                    "jsonrpc":"2.0","id":request["id"],"result":{"action":"accept"}
+                }),
+            };
+            assert!(client.dispatch_response(&reply).await);
+        });
+        let response = proxy
+            .handle(json!({
+                "jsonrpc":"2.0","id":2,"method":"resources/read",
+                "params":{"uri":"file://x"}
+            }))
+            .await;
+        responder.await.unwrap();
+        response[0].clone()
+    }
+
+    let allowed = run(Some(true)).await;
+    assert!(allowed.get("result").is_some(), "{allowed:?}");
+    let rejected_false = run(Some(false)).await;
+    assert_eq!(
+        rejected_false["error"]["code"], -32001,
+        "{rejected_false:?}"
+    );
+    assert!(
+        rejected_false["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("confirmation denied")
+    );
+    let rejected_missing = run(None).await;
+    assert_eq!(
+        rejected_missing["error"]["code"], -32001,
+        "{rejected_missing:?}"
+    );
+}
+
 // Keep the pure-unit checks that document the DLP/taint contracts.
 #[test]
 fn dlp_unit_contract_multiple_matches_and_localhost_filter() {

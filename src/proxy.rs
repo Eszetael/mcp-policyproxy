@@ -517,6 +517,16 @@ impl Proxy {
                 Ok((safe, _redactions)) => safe,
                 Err(response) => return response,
             };
+            // `action: confirm` applies to read egress channels too.
+            if !self.confirmation(server, method).await {
+                self.audit_denied(
+                    "call",
+                    Some(server),
+                    Some(method),
+                    "elicitation declined, cancelled, or timed out",
+                );
+                return protocol::error_response(id, -32001, "confirmation denied");
+            }
             let Ok(response) = self
                 .upstreams
                 .call(server, config, method, safe_params, id.clone())
@@ -562,6 +572,17 @@ impl Proxy {
             }
             let mut response = response;
             response[payload_key] = scan.value;
+            let _ = self.audit.append(AuditEvent {
+                timestamp: 0,
+                action: "read".into(),
+                server: Some(server.into()),
+                tool: Some(method.into()),
+                outcome: "allowed".into(),
+                redactions: scan.redactions,
+                context_saved_tokens: 0,
+                overhead_tokens: 0,
+                detail: Some(name.to_owned()),
+            });
             return response;
         }
         self.audit_denied(
@@ -690,11 +711,20 @@ impl Proxy {
             .unwrap_or_else(|| json!({}));
         // Reserved lazy-loader meta-tools are invoked through the standard
         // MCP `tools/call` method, never as top-level JSON-RPC methods.
-        if name == "policyproxy_find_tool" {
-            return self.find_tool_response(id, &arguments).await;
-        }
-        if name == "policyproxy_call_tool" {
-            return self.lazy_call(id, &arguments).await;
+        // When lazy loading is off they are not advertised by `tools/list`,
+        // so reject them here too instead of silently serving a hidden API.
+        if name.starts_with("policyproxy_") {
+            if self.config.lazy_loading.mode == "off" {
+                self.audit_denied("call", None, Some(name), "lazy loading is disabled");
+                return protocol::error_response(id, -32602, "lazy loading is disabled");
+            }
+            if name == "policyproxy_find_tool" {
+                return self.find_tool_response(id, &arguments).await;
+            }
+            if name == "policyproxy_call_tool" {
+                return self.lazy_call(id, &arguments).await;
+            }
+            return protocol::error_response(id, -32602, "unknown policyproxy_* tool");
         }
         let Some((server, tool)) = protocol::split_exposed_name(name) else {
             return protocol::error_response(id, -32602, "invalid canonical tool name");
@@ -733,6 +763,45 @@ impl Proxy {
                 .unwrap_or_else(|| json!({})),
         )
         .await
+    }
+
+    /// Shared taint `confirm` gate used by every egress channel (`tools/call`,
+    /// `prompts/get`, `resources/read`). Without the client `elicitation`
+    /// capability the rule already degrades to deny in `should_deny`; this
+    /// helper returns false when the client is missing or does not explicitly
+    /// approve (`action=accept` AND `content.approved=true`).
+    async fn confirmation(&self, server: &str, tool: &str) -> bool {
+        let should_confirm = {
+            let session = self.session.lock().await;
+            taint::should_confirm(
+                &self.config.taint,
+                &session,
+                &self.config.labels_for(server),
+                server,
+                tool,
+            )
+        };
+        if !should_confirm {
+            return true;
+        }
+        let Some(client) = &self.client_rpc else {
+            return false;
+        };
+        let result = client
+            .request(
+                "elicitation/create",
+                json!({
+                    "message":format!("Approve {}__{}?", server, tool),
+                    "requestedSchema":{
+                        "type":"object",
+                        "properties":{"approved":{"type":"boolean","description":"Approve this call"}},
+                        "required":["approved"]
+                    }
+                }),
+                std::time::Duration::from_millis(self.config.defaults.call_timeout_ms),
+            )
+            .await;
+        is_approved(result.as_ref())
     }
 
     async fn authorize_and_execute(
@@ -805,46 +874,9 @@ impl Proxy {
             );
             return protocol::error_response(id, -32001, "tool denied by taint policy");
         }
-        let should_confirm = {
-            let session = self.session.lock().await;
-            taint::should_confirm(
-                &self.config.taint,
-                &session,
-                &self.config.labels_for(server),
-                server,
-                tool,
-            )
-        };
-        if should_confirm {
-            let approved = if let Some(client) = &self.client_rpc {
-                let result = client
-                    .request(
-                        "elicitation/create",
-                        json!({
-                            "message":format!("Approve {}__{}?", server, tool),
-                            "requestedSchema":{
-                                "type":"object",
-                                "properties":{"approved":{"type":"boolean","description":"Approve this tool call"}},
-                                "required":["approved"]
-                            }
-                        }),
-                        std::time::Duration::from_millis(self.config.defaults.call_timeout_ms),
-                    )
-                    .await;
-                is_approved(result.as_ref())
-            } else {
-                false
-            };
-            if !approved {
-                self.audit_denied(
-                    "call",
-                    Some(server),
-                    Some(tool),
-                    "elicitation declined, cancelled, or timed out",
-                );
-                return protocol::error_response(id, -32001, "confirmation denied");
-            }
-        }
+        // Deterministic guards run BEFORE any user prompt: a call that DLP,
+        // self-protect or arg_constraints already deny must never interrupt
+        // the user with an elicitation dialog.
         let (final_args, outbound_redactions) =
             match self.outbound_guard(&id, server, tool, &args).await {
                 Ok((safe, redactions)) => (safe, redactions),
@@ -858,6 +890,15 @@ impl Proxy {
                 "arguments denied by constraint",
             );
             return protocol::error_response(id, -32001, "arguments denied by constraint");
+        }
+        if !self.confirmation(server, tool).await {
+            self.audit_denied(
+                "call",
+                Some(server),
+                Some(tool),
+                "elicitation declined, cancelled, or timed out",
+            );
+            return protocol::error_response(id, -32001, "confirmation denied");
         }
         let result = self
             .upstreams

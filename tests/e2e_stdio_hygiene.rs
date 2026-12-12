@@ -4,7 +4,9 @@ use mcp_policyproxy::{
     upstream::UpstreamManager,
 };
 use serde_json::json;
-use std::{fs, io::Cursor, time::Duration};
+use std::io::Cursor;
+#[cfg(unix)]
+use std::{fs, time::Duration};
 use tokio::io::BufReader;
 
 #[tokio::test]
@@ -36,6 +38,7 @@ async fn validates_json_rpc_and_enforces_frame_cap() {
     assert_eq!(json!({"jsonrpc":"2.0"}).as_object().unwrap().len(), 1);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn real_child_pino_logs_and_banner_do_not_break_the_proxy() {
     let script = r#"
@@ -66,6 +69,7 @@ done
     manager.shutdown().await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn stdio_children_are_killed_and_reaped() {
     let dir = tempfile::tempdir().unwrap();
@@ -116,6 +120,83 @@ done
     assert_gone(grandchild).await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn shared_env_file_secrets_are_not_leaked_across_children() {
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = dir.path().join("secrets.json");
+    fs::write(
+        &secrets,
+        br#"{"A_SECRET":"alpha-secret","B_SECRET":"beta-secret"}"#,
+    )
+    .unwrap();
+    let script = |env_dump: &std::path::Path| {
+        format!(
+            r#"env > "{dump}"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"id":"mcp-policyproxy-init"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":"mcp-policyproxy-init","result":{{}}}}'
+      ;;
+    *'"method":"tools/list"'*)
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"tools\":[]}}}}"
+      ;;
+  esac
+done
+"#,
+            dump = env_dump.display()
+        )
+    };
+    let dump_a = dir.path().join("a.env");
+    let dump_b = dir.path().join("b.env");
+    let mut env_a = std::collections::BTreeMap::new();
+    env_a.insert("A_SECRET".to_string(), "${A_SECRET}".to_string());
+    let mut env_b = std::collections::BTreeMap::new();
+    env_b.insert("B_SECRET".to_string(), "${B_SECRET}".to_string());
+    let config_a = ServerConfig {
+        cmd: vec!["sh".into(), "-c".into(), script(&dump_a)],
+        env: env_a,
+        env_file: Some(secrets.clone()),
+        ..ServerConfig::default()
+    };
+    let config_b = ServerConfig {
+        cmd: vec!["sh".into(), "-c".into(), script(&dump_b)],
+        env: env_b,
+        env_file: Some(secrets.clone()),
+        ..ServerConfig::default()
+    };
+    let manager = UpstreamManager::default();
+    manager
+        .call("a", &config_a, "tools/list", json!({}), json!(1))
+        .await
+        .unwrap();
+    manager
+        .call("b", &config_b, "tools/list", json!({}), json!(2))
+        .await
+        .unwrap();
+    manager.shutdown().await;
+
+    let env_a = fs::read_to_string(&dump_a).unwrap();
+    let env_b = fs::read_to_string(&dump_b).unwrap();
+    assert!(env_a.contains("A_SECRET=alpha-secret"), "{env_a}");
+    assert!(
+        !env_a.contains("B_SECRET"),
+        "server A leaked B's env: {env_a}"
+    );
+    assert!(!env_a.contains("beta-secret"), "server A leaked B's secret");
+    assert!(env_b.contains("B_SECRET=beta-secret"), "{env_b}");
+    assert!(
+        !env_b.contains("A_SECRET"),
+        "server B leaked A's env: {env_b}"
+    );
+    assert!(
+        !env_b.contains("alpha-secret"),
+        "server B leaked A's secret"
+    );
+}
+
+#[cfg(target_os = "linux")]
 async fn read_pid(path: &std::path::Path) -> u32 {
     for _ in 0..300 {
         if let Ok(text) = fs::read_to_string(path)
@@ -128,12 +209,14 @@ async fn read_pid(path: &std::path::Path) -> u32 {
     panic!("pid file {} was never written", path.display());
 }
 
+#[cfg(target_os = "linux")]
 fn process_state(pid: u32) -> Option<char> {
     let text = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let after_name = text.rfind(')')?;
     text[after_name + 1..].chars().find(|c| !c.is_whitespace())
 }
 
+#[cfg(target_os = "linux")]
 async fn assert_gone(pid: u32) {
     for _ in 0..300 {
         if process_state(pid).is_none() {
