@@ -1,0 +1,54 @@
+# Example configuration for mcp-policyproxy (v0.1)
+version: 1
+
+defaults:
+  on_error: deny # strict fail-closed
+  timeout_ms: 15000
+  circuit_breaker:
+    failures: 3
+    cooldown_s: 30
+
+lockfile:
+  path: "./mcp-lock.json"
+  mode: enforce # enforce | warn
+
+lazy_loading:
+  enabled: true
+  threshold_tools: 15
+  pin_tools:
+    - "git.status"
+    - "git.diff"
+
+dlp:
+  mode: redact # redact | block
+  detectors:
+    - aws
+    - github
+    - slack_xox
+    - openai
+    - anthropic
+    - stripe
+    - jwt
+    - private_key
+    - db_url
+    - email
+    - credit_card
+
+taint:
+  rules:
+    - when_tainted: ["private", "secret_seen"]
+      on_target: ["egress"]
+      action: deny # deny | confirm
+
+servers:
+  postgres:
+    transport: stdio
+    cmd: ["npx", "-y", "@modelcontextprotocol/server-postgres"]
+    labels: ["private"]
+    read_only: true
+    deny_tools: ["*_drop*", "*_delete*", "*_write*"]
+  fetch:
+    transport: http
+    url: "https://example.com/mcp"
+    protocol: auto # auto-bridge 2025-11-25 <-> 2026-07-28
+    labels: ["egress"]

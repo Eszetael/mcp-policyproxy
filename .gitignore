@@ -1,0 +1,5 @@
+/target
+Cargo.lock
+*.bak
+mcp-lock.local.json
+.env
