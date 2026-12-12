@@ -1,8 +1,6 @@
-use mcp_policyproxy::{
-    config::ServerConfig,
-    transport::stdio::{read_bounded_line, read_frame, sanitize_stdout_line},
-    upstream::UpstreamManager,
-};
+use mcp_policyproxy::transport::stdio::{read_bounded_line, read_frame, sanitize_stdout_line};
+#[cfg(unix)]
+use mcp_policyproxy::{config::ServerConfig, upstream::UpstreamManager};
 use serde_json::json;
 use std::io::Cursor;
 #[cfg(unix)]

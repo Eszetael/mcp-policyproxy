@@ -311,7 +311,7 @@ pub fn resolve_client_path(
         return std::env::var_os("APPDATA")
             .map(PathBuf::from)
             .map(|path| path.join("Claude/claude_desktop_config.json"))
-            .ok_or("APPDATA is not set; pass --file");
+            .ok_or_else(|| "APPDATA is not set; pass --file".to_string());
         #[cfg(all(unix, not(target_os = "macos")))]
         return Ok(home.join(".config/Claude/claude_desktop_config.json"));
         #[cfg(not(any(unix, target_os = "windows")))]
@@ -477,6 +477,8 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 fn write_atomic_mode(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<(), String> {
+    #[cfg(not(unix))]
+    let _ = mode;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }

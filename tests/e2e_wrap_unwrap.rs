@@ -222,13 +222,15 @@ fn resolves_client_paths_for_supported_ides() {
         explicit
     );
     assert!(wrap::resolve_client_path(None, false, false, false).is_err());
-    assert!(
-        wrap::resolve_client_path(None, true, false, false)
-            .unwrap()
-            .ends_with(".cursor/mcp.json")
-    );
-    let claude_code = wrap::resolve_client_path(None, false, true, false).unwrap();
-    assert!(claude_code.ends_with(".mcp.json") || claude_code.ends_with(".claude.json"));
+    if std::env::var_os("HOME").is_some() {
+        assert!(
+            wrap::resolve_client_path(None, true, false, false)
+                .unwrap()
+                .ends_with(".cursor/mcp.json")
+        );
+        let claude_code = wrap::resolve_client_path(None, false, true, false).unwrap();
+        assert!(claude_code.ends_with(".mcp.json") || claude_code.ends_with(".claude.json"));
+    }
     #[cfg(all(unix, not(target_os = "macos")))]
     assert!(
         wrap::resolve_client_path(None, false, false, true)

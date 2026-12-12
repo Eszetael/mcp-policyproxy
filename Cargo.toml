@@ -2,8 +2,22 @@
 name = "mcp-policyproxy"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.100"
 license = "MIT OR Apache-2.0"
-description = "A fail-closed local MCP policy proxy"
+description = "A fail-closed local MCP policy proxy with tool pinning, DLP and taint control"
+keywords = ["mcp", "proxy", "security", "policy", "dlp"]
+categories = ["command-line-utilities", "network-programming", "security"]
+readme = "README.md"
+# TODO: add repository/homepage once a public URL exists:
+# repository = "<url>"
+# homepage = "<url>"
+exclude = [
+    ".swarm/**",
+    "*.bak",
+    "audit.jsonl",
+    "mcp-lock*.json",
+    "policy.env.json",
+]
 
 [[bin]]
 name = "mcp-policyproxy"

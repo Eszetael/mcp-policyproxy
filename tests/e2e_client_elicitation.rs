@@ -1,3 +1,6 @@
+// Mock upstreams in this suite are POSIX shell scripts.
+#![cfg(unix)]
+
 use mcp_policyproxy::{
     client::ClientRpc,
     config::{Config, ServerConfig, TaintRule},

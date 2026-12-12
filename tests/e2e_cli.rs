@@ -2,15 +2,13 @@
 //! on its exit status, stdout and stderr.
 
 use serde_json::{Value, json};
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 use std::{
     fs,
     io::Write,
-    process::{Command, Stdio},
-};
-#[cfg(unix)]
-use std::{
     path::Path,
-    time::{Duration, Instant},
+    process::{Command, Stdio},
 };
 
 fn binary() -> &'static str {

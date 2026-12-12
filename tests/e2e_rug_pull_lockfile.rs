@@ -1,3 +1,6 @@
+// Mock upstreams in this suite are POSIX shell scripts.
+#![cfg(unix)]
+
 use mcp_policyproxy::{
     config::{Config, ServerConfig, ToolRef},
     lockfile::{Lockfile, command_is_unpinned, suspicious_patterns},

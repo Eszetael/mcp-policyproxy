@@ -141,12 +141,10 @@ pub fn canonical_protected_paths(paths: &[String]) -> Vec<String> {
         if let Some(parent) = canonical.parent() {
             // Only treat a *dedicated* config directory as protected. Adding
             // an arbitrary parent (a project root, $HOME or /tmp) would block
-            // every legitimate file read next to policy.yaml.
-            let dedicated = parent
-                .file_name()
-                .and_then(|value| value.to_str())
-                .is_some_and(|name| name == "mcp-policyproxy");
-            if dedicated {
+            // every legitimate file read next to policy.yaml. A directory that
+            // merely carries the project name (e.g. a cloned repository) is
+            // not dedicated, so it must not be protected as a whole.
+            if is_dedicated_config_dir(parent) {
                 let parent = parent.to_string_lossy().to_string();
                 if parent.len() > 1 {
                     push_unique(&mut needles, &parent);
@@ -162,6 +160,49 @@ fn push_unique(needles: &mut Vec<String>, value: &str) {
     if !value.is_empty() && !needles.iter().any(|existing| existing == value) {
         needles.push(value.to_owned());
     }
+}
+
+/// A directory is a *dedicated* config directory only when it is the
+/// per-application config folder `.../mcp-policyproxy` directly below a
+/// platform config base (`.config`, macOS `Application Support` or
+/// `%APPDATA%`). Any other directory that happens to be named
+/// `mcp-policyproxy` (a source checkout, for example) is not protected as a
+/// whole, because that would block legitimate reads of unrelated files.
+fn is_dedicated_config_dir(parent: &std::path::Path) -> bool {
+    if parent.file_name().and_then(|value| value.to_str()) != Some("mcp-policyproxy") {
+        return false;
+    }
+    let base_name = parent
+        .parent()
+        .and_then(|base| base.file_name())
+        .and_then(|value| value.to_str());
+    base_name == Some(".config") || platform_config_dir(parent)
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn platform_config_dir(parent: &std::path::Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let base_name = parent
+            .parent()
+            .and_then(|base| base.file_name())
+            .and_then(|value| value.to_str());
+        if base_name == Some("Application Support") {
+            return true;
+        }
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(appdata) = std::env::var_os("APPDATA")
+        && parent == std::path::Path::new(&appdata).join("mcp-policyproxy")
+    {
+        return true;
+    }
+    false
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn platform_config_dir(_parent: &std::path::Path) -> bool {
+    false
 }
 
 /// Candidate strings evaluated by policy checks: the raw value, its NFKC
@@ -217,4 +258,56 @@ pub fn record_response_taint(session: &mut Session, labels: &[String], fingerpri
     session
         .secret_fingerprints
         .extend(fingerprints.iter().cloned());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn dedicated_dir_heuristic_ignores_a_project_checkout() {
+        let root =
+            std::env::temp_dir().join(format!("mcp-policyproxy-dedicated-{}", std::process::id()));
+        let project = root.join("mcp-policyproxy");
+        let config_dir = root.join(".config").join("mcp-policyproxy");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let canonical_project = std::fs::canonicalize(&project).unwrap();
+        let canonical_config = std::fs::canonicalize(&config_dir).unwrap();
+
+        assert!(!is_dedicated_config_dir(&canonical_project));
+        assert!(!is_dedicated_config_dir(Path::new("/tmp/mcp-policyproxy")));
+        assert!(is_dedicated_config_dir(&canonical_config));
+
+        // A project checkout named `mcp-policyproxy` must protect its own
+        // policy.yaml, but not every file below the checkout directory.
+        let policy_path = canonical_project.join("policy.yaml");
+        let needles = canonical_protected_paths(&[policy_path.to_string_lossy().into_owned()]);
+        assert!(
+            needles
+                .iter()
+                .any(|needle| needle == &policy_path.to_string_lossy())
+        );
+        assert!(
+            !needles
+                .iter()
+                .any(|needle| needle == &canonical_project.to_string_lossy()),
+            "project directory must not be a protected needle: {needles:?}"
+        );
+
+        // A dedicated config directory keeps whole-directory protection.
+        let needles = canonical_protected_paths(&[config_dir
+            .join("policy.yaml")
+            .to_string_lossy()
+            .into_owned()]);
+        assert!(
+            needles
+                .iter()
+                .any(|needle| needle == &canonical_config.to_string_lossy()),
+            "dedicated config directory must be protected: {needles:?}"
+        );
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }

@@ -1,6 +1,9 @@
 //! Real end-to-end tests through `Proxy::handle` / `tools/call` (no unit-only
 //! shortcuts). Every call goes through the single enforcement chokepoint, the
 //! real stdio `UpstreamManager`, the lockfile and `audit.jsonl`.
+//!
+//! The mock upstreams are POSIX shell scripts, so these tests only run on Unix.
+#![cfg(unix)]
 
 use mcp_policyproxy::{
     client::ClientRpc,

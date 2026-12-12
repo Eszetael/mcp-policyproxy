@@ -297,8 +297,9 @@ async fn run_proxy(config_path: PathBuf) -> Result<(), String> {
 
 #[cfg(unix)]
 type TermStream = Option<tokio::signal::unix::Signal>;
+
 #[cfg(not(unix))]
-type TermStream = ();
+struct TermStream;
 
 #[cfg(unix)]
 fn termination_stream() -> TermStream {
@@ -306,11 +307,15 @@ fn termination_stream() -> TermStream {
 }
 
 #[cfg(not(unix))]
-fn termination_stream() -> TermStream {}
+fn termination_stream() -> TermStream {
+    TermStream
+}
 
 /// Register the SIGTERM/SIGINT stream ONCE (before the main loop) so no
 /// signal can be lost in the gap between handler invocations.
 async fn termination_signal(stream: &mut TermStream) {
+    #[cfg(not(unix))]
+    let _ = stream;
     #[cfg(unix)]
     match stream {
         Some(sigterm) => {
