@@ -11,7 +11,10 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
 };
-use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::{
+    io::{AsyncWriteExt, BufReader},
+    sync::mpsc,
+};
 use tracing_subscriber::fmt::writer::MakeWriterExt;
 
 #[derive(Parser)]
@@ -34,8 +37,18 @@ enum Command {
     },
     /// Wrap or restore an IDE JSON config.
     Wrap {
-        #[arg(long)]
-        file: PathBuf,
+        #[arg(
+            long,
+            required_unless_present_any = ["cursor", "claude_code", "claude_desktop"],
+            conflicts_with_all = ["cursor", "claude_code", "claude_desktop"]
+        )]
+        file: Option<PathBuf>,
+        #[arg(long, conflicts_with_all = ["file", "claude_code", "claude_desktop"])]
+        cursor: bool,
+        #[arg(long, conflicts_with_all = ["file", "cursor", "claude_desktop"])]
+        claude_code: bool,
+        #[arg(long, conflicts_with_all = ["file", "cursor", "claude_code"])]
+        claude_desktop: bool,
         #[arg(long, default_value = "policy.yaml")]
         policy: PathBuf,
         #[arg(long, default_value = "policy.env.json")]
@@ -84,10 +97,14 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
         Command::Run { config } => run_proxy(config).await,
         Command::Wrap {
             file,
+            cursor,
+            claude_code,
+            claude_desktop,
             policy,
             env_file,
             unwrap: do_unwrap,
         } => {
+            let file = wrap::resolve_client_path(file, cursor, claude_code, claude_desktop)?;
             if do_unwrap {
                 wrap::unwrap(&file)?;
             } else {
@@ -99,6 +116,9 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
                 );
                 for server in result.skipped_oauth {
                     eprintln!("skipped IDE-managed OAuth server {server}");
+                }
+                for warning in result.warnings {
+                    eprintln!("warning: {warning}");
                 }
             }
             Ok(())
@@ -135,49 +155,86 @@ async fn run_proxy(config_path: PathBuf) -> Result<(), String> {
             return Err(format!("lockfile command pin mismatch for {server}"));
         }
     }
-    let proxy = Proxy::new(config, lockfile, config_path);
-    let stdin = tokio::io::stdin();
-    let stdout = tokio::io::stdout();
-    let mut input = BufReader::new(stdin);
-    let mut output = tokio::io::BufWriter::new(stdout);
-    loop {
-        let line = match mcp_policyproxy::transport::stdio::read_bounded_line(
-            &mut input,
-            proxy.config.defaults.max_frame_bytes,
-        )
-        .await
-        {
-            Ok(Some(line)) => line,
-            Ok(None) => break,
-            Err(_) => {
-                write_json_line(
-                    &mut output,
-                    &protocol::error_response(
-                        Value::Null,
-                        -32700,
-                        "frame exceeds configured limit",
-                    ),
-                )
-                .await?;
+    let mut proxy = Proxy::new(config, lockfile, config_path);
+    let (outgoing_tx, mut outgoing_rx) = mpsc::unbounded_channel::<Value>();
+    let client_rpc = mcp_policyproxy::client::ClientRpc::new(outgoing_tx.clone());
+    proxy.client_rpc = Some(client_rpc.clone());
+    let (incoming_tx, mut incoming_rx) = mpsc::channel::<Value>(32);
+
+    let input_rpc = client_rpc.clone();
+    let input_tx = incoming_tx.clone();
+    let max_frame_bytes = proxy.config.defaults.max_frame_bytes;
+    let input_task = tokio::spawn(async move {
+        let mut input = BufReader::new(tokio::io::stdin());
+        loop {
+            let line = match mcp_policyproxy::transport::stdio::read_bounded_line(
+                &mut input,
+                max_frame_bytes,
+            )
+            .await
+            {
+                Ok(Some(line)) => line,
+                Ok(None) => break,
+                Err(_) => {
+                    if input_tx
+                        .send(protocol::error_response(
+                            Value::Null,
+                            -32700,
+                            "frame exceeds configured limit",
+                        ))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            let message: Value = match serde_json::from_slice(&line) {
+                Ok(value) => value,
+                Err(_) => {
+                    if input_tx
+                        .send(protocol::error_response(Value::Null, -32700, "parse error"))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            if input_rpc.dispatch_response(&message).await {
                 continue;
             }
-        };
-        let message: Value = match serde_json::from_slice(&line) {
-            Ok(value) => value,
-            Err(_) => {
-                write_json_line(
-                    &mut output,
-                    &protocol::error_response(Value::Null, -32700, "parse error"),
-                )
-                .await?;
-                continue;
+            if input_tx.send(message).await.is_err() {
+                break;
             }
-        };
-        if let Some(response) = proxy.handle(message).await {
-            write_json_line(&mut output, &response).await?;
+        }
+    });
+
+    let writer_task = tokio::spawn(async move {
+        let mut output = tokio::io::BufWriter::new(tokio::io::stdout());
+        while let Some(message) = outgoing_rx.recv().await {
+            if write_json_line(&mut output, &message).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    while let Some(message) = incoming_rx.recv().await {
+        for response in proxy.handle(message).await {
+            if outgoing_tx.send(response).is_err() {
+                break;
+            }
         }
     }
-    output.flush().await.map_err(|e| e.to_string())?;
+    // Kill and reap every upstream child process group before exiting so
+    // no zombie (or orphaned grandchild) processes are left behind.
+    proxy.upstreams.shutdown().await;
+    drop(proxy);
+    drop(outgoing_tx);
+    let _ = input_task.await;
+    let _ = writer_task.await;
     Ok(())
 }
 
@@ -201,7 +258,12 @@ async fn lock_init(config_path: PathBuf) -> Result<(), String> {
     } else {
         config.lockfile.path.clone()
     };
-    let upstreams = UpstreamManager::default();
+    let upstreams = UpstreamManager::with_options(
+        config.defaults.list_timeout_ms,
+        config.defaults.call_timeout_ms,
+        config.defaults.circuit_breaker.failures,
+        config.defaults.circuit_breaker.cooldown_s,
+    );
     let mut lockfile = Lockfile {
         version: 1,
         ..Lockfile::default()
@@ -210,29 +272,47 @@ async fn lock_init(config_path: PathBuf) -> Result<(), String> {
         let response = upstreams
             .call(server, server_config, "tools/list", json!({}), json!(1))
             .await?;
-        if let Some(tools) = response.pointer("/result/tools").and_then(Value::as_array) {
-            for tool in tools {
-                for warning in mcp_policyproxy::lockfile::suspicious_patterns(tool) {
-                    eprintln!(
-                        "warning: {server}/{} {warning}",
-                        tool["name"].as_str().unwrap_or("?")
-                    );
-                }
-                lockfile.pin_tool(server, tool)?;
+        let tools = response
+            .pointer("/result/tools")
+            .and_then(Value::as_array)
+            .ok_or_else(|| format!("{server} tools/list returned no tools array"))?;
+        for tool in tools {
+            eprintln!(
+                "lock init review: {server}/{}: {}",
+                tool["name"].as_str().unwrap_or("?"),
+                tool["description"].as_str().unwrap_or("")
+            );
+            for warning in mcp_policyproxy::lockfile::suspicious_patterns(tool) {
+                eprintln!(
+                    "warning: {server}/{} {warning}",
+                    tool["name"].as_str().unwrap_or("?")
+                );
             }
+            lockfile.pin_tool(server, tool)?;
+        }
+        let instructions = upstreams.instructions(server).await.unwrap_or(Value::Null);
+        if !instructions.is_null() {
+            eprintln!("lock init review: {server} instructions: {instructions}");
+        }
+        lockfile.pin_surface(server, "instructions", &instructions)?;
+        for method in ["prompts/list", "resources/list", "resources/templates/list"] {
+            let surface = upstreams
+                .call(server, server_config, method, json!({}), json!(2))
+                .await?;
+            let metadata = surface
+                .get("result")
+                .cloned()
+                .unwrap_or_else(|| json!({"unsupported":true}));
+            if !metadata.is_null() && metadata.get("unsupported").is_none() {
+                eprintln!("lock init review: {server} {method}: {metadata}");
+            }
+            lockfile.pin_surface(server, method, &metadata)?;
         }
         if !server_config.cmd.is_empty() {
-            let pinned = server_config
-                .cmd
-                .iter()
-                .any(|arg| arg.contains('@') && !arg.starts_with('@'));
-            if !pinned
-                && server_config
-                    .cmd
-                    .iter()
-                    .any(|arg| arg == "npx" || arg == "uvx")
-            {
-                eprintln!("warning: {server} uses unpinned npx/uvx command");
+            if mcp_policyproxy::lockfile::command_is_unpinned(&server_config.cmd) {
+                eprintln!(
+                    "warning: {server} uses an unpinned npx/uvx command; pin an explicit @version"
+                );
             }
             lockfile
                 .commands

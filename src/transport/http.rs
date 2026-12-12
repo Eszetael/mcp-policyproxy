@@ -1,3 +1,4 @@
+use futures_util::StreamExt;
 use reqwest::{Client, Response, StatusCode};
 use serde_json::Value;
 use std::time::Duration;
@@ -53,10 +54,14 @@ impl HttpTransport {
             request = request.header("Mcp-Session-Id", id);
         }
         let response = request.send().await.map_err(|e| e.to_string())?;
-        self.consume(response).await
+        self.consume(response, message.get("id")).await
     }
 
-    async fn consume(&mut self, response: Response) -> Result<Vec<Value>, String> {
+    async fn consume(
+        &mut self,
+        response: Response,
+        expected_id: Option<&Value>,
+    ) -> Result<Vec<Value>, String> {
         if response.status().is_server_error() {
             return Err(format!("upstream HTTP {}", response.status()));
         }
@@ -78,10 +83,35 @@ impl HttpTransport {
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.starts_with("text/event-stream"));
-        let body = response.text().await.map_err(|e| e.to_string())?;
         if is_sse {
-            Ok(crate::bridge::parse_sse(&body))
+            let mut stream = response.bytes_stream();
+            let mut buffer = String::new();
+            let mut total_bytes = 0usize;
+            let mut messages = Vec::new();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.map_err(|e| e.to_string())?;
+                total_bytes = total_bytes.saturating_add(chunk.len());
+                if total_bytes > crate::transport::stdio::MAX_FRAME_BYTES {
+                    return Err("SSE response exceeds 16 MiB".into());
+                }
+                buffer.push_str(&String::from_utf8_lossy(&chunk));
+                buffer = buffer.replace("\r\n", "\n");
+                while let Some(end) = buffer.find("\n\n") {
+                    let event = buffer.drain(..end + 2).collect::<String>();
+                    messages.extend(crate::bridge::parse_sse(&event));
+                    if expected_id.is_some_and(|id| {
+                        messages.iter().any(|message| message.get("id") == Some(id))
+                    }) {
+                        return Ok(messages);
+                    }
+                }
+            }
+            if !buffer.trim().is_empty() {
+                messages.extend(crate::bridge::parse_sse(&buffer));
+            }
+            Ok(messages)
         } else {
+            let body = response.text().await.map_err(|e| e.to_string())?;
             serde_json::from_str::<Value>(&body)
                 .map(|v| vec![v])
                 .map_err(|e| e.to_string())

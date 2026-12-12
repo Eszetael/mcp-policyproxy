@@ -1,33 +1,97 @@
 use mcp_policyproxy::wrap;
 use serde_json::Value;
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 #[test]
-fn wrap_preserves_unknown_keys_skips_oauth_and_restores_original() {
+fn claude_projects_wrap_preserves_data_secrets_and_oauth() {
     let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("client.json");
+    let config = dir.path().join(".claude.json");
     let policy = dir.path().join("policy.yaml");
-    let env = dir.path().join("secrets.json");
+    let env = dir.path().join("private/secrets.json");
     let original = serde_json::json!({
-        "unknown":{"keep":true},
-        "mcpServers":{
-            "local":{"command":"node","args":["server.js"],"env":{"TOKEN":"plaintext-secret"}},
-            "oauth":{"url":"https://example.test/mcp"}
+        "topLevelUnknown":{"keep":true},
+        "projects":{
+            "/repo/one":{
+                "mcpServers":{
+                    "local":{
+                        "command":"npx",
+                        "args":["-y","some-package"],
+                        "cwd":"/repo/one",
+                        "env":{"TOKEN":"plaintext-secret","MODE":"strict"}
+                    },
+                    "oauth":{"url":"https://oauth.example/mcp"},
+                    "remote":{
+                        "url":"https://remote.example/mcp",
+                        "headers":{"Authorization":"Bearer plaintext-token","X-Org":"acme"}
+                    }
+                },
+                "projectUnknown":[1,2,3]
+            },
+            "/repo/two":{
+                "other":"preserve",
+                "mcpServers":{"server":{"command":"node","args":["server.js"]}}
+            }
         }
     });
-    fs::write(&config, serde_json::to_vec_pretty(&original).unwrap()).unwrap();
+    let original_bytes = serde_json::to_vec_pretty(&original).unwrap();
+    fs::write(&config, &original_bytes).unwrap();
+
     let result = wrap::wrap(&config, &policy, &env).unwrap();
-    assert_eq!(result.skipped_oauth, vec!["oauth"]);
-    assert!(
-        !fs::read_to_string(&policy)
-            .unwrap()
-            .contains("plaintext-secret")
+    assert_eq!(result.skipped_oauth, vec!["project:/repo/one/oauth"]);
+    assert_eq!(result.warnings.len(), 1);
+    assert!(result.policy_path.exists());
+    let generated_text = fs::read_to_string(&result.policy_path).unwrap();
+    assert!(!generated_text.contains("plaintext-secret"));
+    assert!(!generated_text.contains("plaintext-token"));
+    let generated: Value = serde_json::from_str(&generated_text).unwrap();
+    assert_eq!(generated["servers"]["local"]["transport"], "stdio");
+    assert_eq!(
+        generated["servers"]["local"]["cmd"],
+        serde_json::json!(["npx", "-y", "some-package"])
     );
+    assert_eq!(generated["servers"]["local"]["cwd"], "/repo/one");
+    assert!(
+        generated["servers"]["local"]["env"]["TOKEN"]
+            .as_str()
+            .unwrap()
+            .starts_with("${")
+    );
+    assert_eq!(
+        generated["servers"]["remote"]["url"],
+        "https://remote.example/mcp"
+    );
+    assert!(
+        generated["servers"]["remote"]["headers"]["Authorization"]
+            .as_str()
+            .unwrap()
+            .starts_with("${")
+    );
+    assert_eq!(
+        generated["servers"]["remote"]["headers"]["X-Org"],
+        "${MCP_PROXY_PROJECT__REPO_ONE_REMOTE_X_ORG}"
+    );
+    assert!(generated["servers"].get("oauth").is_none());
+
     let wrapped: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
-    assert_eq!(wrapped["unknown"]["keep"], true);
-    assert_eq!(wrapped["mcpServers"]["local"]["command"], "mcp-policyproxy");
-    let secrets: Value = serde_json::from_slice(&fs::read(&env).unwrap()).unwrap();
-    assert!(secrets.to_string().contains("plaintext-secret"));
+    assert_eq!(wrapped["topLevelUnknown"]["keep"], true);
+    assert_eq!(wrapped["projects"]["/repo/one"]["projectUnknown"][1], 2);
+    assert_eq!(
+        wrapped["projects"]["/repo/one"]["mcpServers"]["local"]["command"],
+        "mcp-policyproxy"
+    );
+    assert_eq!(
+        wrapped["projects"]["/repo/one"]["mcpServers"]["oauth"]["url"],
+        "https://oauth.example/mcp"
+    );
+    assert_eq!(wrapped["projects"]["/repo/two"]["other"], "preserve");
+    assert!(wrap::wrap(&config, &policy, &env).is_err());
+
+    let env_values: Value = serde_json::from_slice(&fs::read(&env).unwrap()).unwrap();
+    assert!(env_values.to_string().contains("plaintext-secret"));
+    assert!(env_values.to_string().contains("plaintext-token"));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -35,13 +99,86 @@ fn wrap_preserves_unknown_keys_skips_oauth_and_restores_original() {
             fs::metadata(&env).unwrap().permissions().mode() & 0o777,
             0o600
         );
+        assert_eq!(
+            fs::metadata(config.with_extension("json.bak"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
     }
+
     wrap::unwrap(&config).unwrap();
-    let restored: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
-    assert_eq!(restored["mcpServers"], original["mcpServers"]);
-    assert_eq!(restored["unknown"], original["unknown"]);
+    assert_eq!(fs::read(&config).unwrap(), original_bytes);
+}
+
+#[test]
+fn file_flag_wraps_projects_in_any_filename() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("custom-client.json");
+    let policy = dir.path().join("policy.yaml");
+    let env = dir.path().join("secrets.json");
+    let original = serde_json::json!({
+        "top":true,
+        "projects":{
+            "/work":{
+                "kept":[1,2],
+                "mcpServers":{"srv":{"command":"node","args":["s.js"],"cwd":"/work"}}
+            }
+        }
+    });
+    let original_bytes = serde_json::to_vec_pretty(&original).unwrap();
+    fs::write(&config, &original_bytes).unwrap();
+
+    let result = wrap::wrap(&config, &policy, &env).unwrap();
+    assert!(result.skipped_oauth.is_empty());
+    let wrapped: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    assert_eq!(wrapped["top"], true);
+    assert_eq!(wrapped["projects"]["/work"]["kept"][1], 2);
+    assert_eq!(
+        wrapped["projects"]["/work"]["mcpServers"]["srv"]["command"],
+        "mcp-policyproxy"
+    );
+    wrap::unwrap(&config).unwrap();
+    assert_eq!(fs::read(&config).unwrap(), original_bytes);
+}
+
+#[test]
+fn edited_wrapped_config_is_not_unwrapped() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("client.json");
+    let policy = dir.path().join("policy.yaml");
+    let env = dir.path().join("secrets.json");
+    let original = serde_json::json!({"mcpServers":{"local":{"command":"node"}}});
+    fs::write(&config, serde_json::to_vec(&original).unwrap()).unwrap();
+    wrap::wrap(&config, &policy, &env).unwrap();
+    let mut wrapped: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    wrapped["customEdit"] = serde_json::json!(true);
+    fs::write(&config, serde_json::to_vec(&wrapped).unwrap()).unwrap();
+    assert!(wrap::unwrap(&config).is_err());
+    assert!(Path::new(&format!("{}.bak", config.display())).exists());
+}
+
+#[test]
+fn resolves_client_paths_for_supported_ides() {
+    let explicit = PathBuf::from("/tmp/explicit-mcp.json");
+    assert_eq!(
+        wrap::resolve_client_path(Some(explicit.clone()), false, false, false).unwrap(),
+        explicit
+    );
+    assert!(wrap::resolve_client_path(None, false, false, false).is_err());
     assert!(
-        Path::new(&format!("{}.bak", config.display())).exists()
-            || dir.path().join("client.json.bak").exists()
+        wrap::resolve_client_path(None, true, false, false)
+            .unwrap()
+            .ends_with(".cursor/mcp.json")
+    );
+    let claude_code = wrap::resolve_client_path(None, false, true, false).unwrap();
+    assert!(claude_code.ends_with(".mcp.json") || claude_code.ends_with(".claude.json"));
+    #[cfg(all(unix, not(target_os = "macos")))]
+    assert!(
+        wrap::resolve_client_path(None, false, false, true)
+            .unwrap()
+            .ends_with(".config/Claude/claude_desktop_config.json")
     );
 }

@@ -2,6 +2,7 @@
 
 pub mod audit;
 pub mod bridge;
+pub mod client;
 pub mod config;
 pub mod dlp;
 pub mod lazy;

@@ -188,6 +188,24 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
+/// Detect `npx -y <pkg>` / `uvx <pkg>` invocations that omit an explicit
+/// `@version`. Unpinned package managers run mutable code and must be
+/// flagged during `lock init` and `wrap` (SPEC §3.5).
+pub fn command_is_unpinned(command: &[String]) -> bool {
+    let Some(program) = command.first().map(String::as_str) else {
+        return false;
+    };
+    if program != "npx" && program != "uvx" {
+        return false;
+    }
+    let package = command.iter().skip(1).find(|arg| !arg.starts_with('-'));
+    !package.is_some_and(|package| {
+        package
+            .rfind('@')
+            .is_some_and(|position| position > 0 && position + 1 < package.len())
+    })
+}
+
 pub fn suspicious_patterns(tool: &Value) -> Vec<String> {
     let mut findings = Vec::new();
     let text = tool.to_string();

@@ -66,4 +66,36 @@ fn redacts_high_confidence_tokens_and_blocks_tainted_egress() {
         "git",
         "status"
     ));
+
+    let confirm_config = TaintConfig {
+        rules: vec![TaintRule {
+            when_tainted: vec!["private".into()],
+            on_target: vec!["egress".into()],
+            action: "confirm".into(),
+            exempt_tools: Vec::new(),
+        }],
+    };
+    assert!(taint::should_deny(
+        &confirm_config,
+        &session,
+        &["egress".into()],
+        "fetch",
+        "send"
+    ));
+    let mut elicitation_session = session;
+    elicitation_session.elicitation_supported = true;
+    assert!(!taint::should_deny(
+        &confirm_config,
+        &elicitation_session,
+        &["egress".into()],
+        "fetch",
+        "send"
+    ));
+    assert!(taint::should_confirm(
+        &confirm_config,
+        &elicitation_session,
+        &["egress".into()],
+        "fetch",
+        "send"
+    ));
 }

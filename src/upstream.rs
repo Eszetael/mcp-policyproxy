@@ -15,6 +15,7 @@ struct StdioProcess {
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+    initialize_result: Value,
 }
 
 impl Drop for StdioProcess {
@@ -31,15 +32,100 @@ impl Drop for StdioProcess {
     }
 }
 
-#[derive(Default)]
 pub struct UpstreamManager {
     stdio: Mutex<HashMap<String, Arc<Mutex<StdioProcess>>>>,
     http: Mutex<HashMap<String, Arc<Mutex<HttpTransport>>>>,
     http_protocol: Mutex<HashMap<String, String>>,
     http_breakers: Mutex<HashMap<String, crate::bridge::CircuitBreaker>>,
+    server_instructions: Mutex<HashMap<String, Value>>,
+    notifications: Mutex<Vec<(String, Value)>>,
+    list_timeout: Duration,
+    call_timeout: Duration,
+    breaker_failures: usize,
+    breaker_cooldown: Duration,
+}
+
+impl Default for UpstreamManager {
+    fn default() -> Self {
+        Self::with_options(5_000, 15_000, 3, 30)
+    }
 }
 
 impl UpstreamManager {
+    pub fn with_options(
+        list_timeout_ms: u64,
+        call_timeout_ms: u64,
+        breaker_failures: usize,
+        breaker_cooldown_s: u64,
+    ) -> Self {
+        Self::with_durations(
+            Duration::from_millis(list_timeout_ms.max(1)),
+            Duration::from_millis(call_timeout_ms.max(1)),
+            breaker_failures,
+            Duration::from_secs(breaker_cooldown_s),
+        )
+    }
+
+    pub fn with_durations(
+        list_timeout: Duration,
+        call_timeout: Duration,
+        breaker_failures: usize,
+        breaker_cooldown: Duration,
+    ) -> Self {
+        Self {
+            stdio: Mutex::new(HashMap::new()),
+            http: Mutex::new(HashMap::new()),
+            http_protocol: Mutex::new(HashMap::new()),
+            http_breakers: Mutex::new(HashMap::new()),
+            server_instructions: Mutex::new(HashMap::new()),
+            notifications: Mutex::new(Vec::new()),
+            list_timeout,
+            call_timeout,
+            breaker_failures: breaker_failures.max(1),
+            breaker_cooldown,
+        }
+    }
+
+    pub async fn take_notifications(&self) -> Vec<(String, Value)> {
+        std::mem::take(&mut *self.notifications.lock().await)
+    }
+
+    /// Send a JSON-RPC error back to a stdio upstream that issued a
+    /// server-to-client request. Denying is fail-closed and keeps the
+    /// upstream from waiting forever on a reply it will never receive.
+    pub async fn deny_request(&self, server: &str, id: Value, code: i64, message: &str) {
+        let response = serde_json::json!({
+            "jsonrpc":"2.0","id":id,
+            "error":{"code":code,"message":message}
+        });
+        let processes = self.stdio.lock().await;
+        if let Some(process) = processes.get(server) {
+            let mut process = process.lock().await;
+            if let Ok(mut bytes) = serde_json::to_vec(&response) {
+                bytes.push(b'\n');
+                let _ = process.stdin.write_all(&bytes).await;
+                let _ = process.stdin.flush().await;
+            }
+        }
+    }
+
+    /// Terminate every stdio child process group and reap it. Called on
+    /// proxy shutdown so no zombie children are left behind.
+    pub async fn shutdown(&self) {
+        let processes = {
+            let mut map = self.stdio.lock().await;
+            std::mem::take(&mut *map)
+        };
+        for (_, process) in processes {
+            let mut process = process.lock().await;
+            terminate(&mut process).await;
+        }
+    }
+
+    pub async fn instructions(&self, server: &str) -> Option<Value> {
+        self.server_instructions.lock().await.get(server).cloned()
+    }
+
     pub async fn call(
         &self,
         server: &str,
@@ -60,6 +146,14 @@ impl UpstreamManager {
                 Arc::clone(process)
             } else {
                 let process = Self::spawn(server, config).await?;
+                self.server_instructions.lock().await.insert(
+                    server.to_owned(),
+                    process
+                        .initialize_result
+                        .get("instructions")
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                );
                 let process = Arc::new(Mutex::new(process));
                 processes.insert(server.to_owned(), Arc::clone(&process));
                 process
@@ -89,10 +183,17 @@ impl UpstreamManager {
             else {
                 return Err(format!("upstream {server} closed stdout"));
             };
-            if let Some(response) = sanitize_stdout_line(server, &line)
-                && response.get("id") == Some(&request["id"])
-            {
-                return Ok(response);
+            match sanitize_stdout_line(server, &line) {
+                Some(response) if response.get("id") == Some(&request["id"]) => {
+                    return Ok(response);
+                }
+                Some(message) if message.get("method").is_some() => {
+                    self.notifications
+                        .lock()
+                        .await
+                        .push((server.to_owned(), message));
+                }
+                _ => {}
             }
         }
     }
@@ -144,6 +245,7 @@ impl UpstreamManager {
             child,
             stdin,
             stdout: BufReader::new(stdout),
+            initialize_result: Value::Null,
         };
         let initialize = serde_json::json!({
             "jsonrpc":"2.0","id":"mcp-policyproxy-init","method":"initialize",
@@ -166,6 +268,10 @@ impl UpstreamManager {
             if let Some(response) = sanitize_stdout_line(server, &line)
                 && response.get("id") == Some(&initialize["id"])
             {
+                if response.get("error").is_some() {
+                    return Err(format!("upstream {server} rejected initialize"));
+                }
+                process.initialize_result = response.get("result").cloned().unwrap_or(Value::Null);
                 break;
             }
         }
@@ -180,6 +286,41 @@ impl UpstreamManager {
     }
 
     async fn call_http(
+        &self,
+        server: &str,
+        config: &ServerConfig,
+        method: &str,
+        params: Value,
+        id: Value,
+    ) -> Result<Value, String> {
+        let permitted = {
+            let mut breakers = self.http_breakers.lock().await;
+            breakers
+                .entry(server.to_owned())
+                .or_insert_with(|| {
+                    crate::bridge::CircuitBreaker::new(self.breaker_failures, self.breaker_cooldown)
+                })
+                .permit()
+        };
+        if !permitted {
+            return Err("HTTP circuit breaker is open".into());
+        }
+        let result = self
+            .call_http_inner(server, config, method, params, id)
+            .await;
+        let mut breakers = self.http_breakers.lock().await;
+        let breaker = breakers.entry(server.to_owned()).or_insert_with(|| {
+            crate::bridge::CircuitBreaker::new(self.breaker_failures, self.breaker_cooldown)
+        });
+        match &result {
+            Ok(_) => breaker.success(),
+            Err(error) if error.starts_with("upstream HTTP 4") => breaker.success(),
+            Err(_) => breaker.transport_failure(),
+        }
+        result
+    }
+
+    async fn call_http_inner(
         &self,
         server: &str,
         config: &ServerConfig,
@@ -209,17 +350,6 @@ impl UpstreamManager {
             }
         };
 
-        let breaker_permitted = {
-            let mut breakers = self.http_breakers.lock().await;
-            breakers
-                .entry(server.to_owned())
-                .or_insert_with(|| crate::bridge::CircuitBreaker::new(3, Duration::from_secs(30)))
-                .permit()
-        };
-        if !breaker_permitted {
-            return Err("HTTP circuit breaker is open".into());
-        }
-
         let protocol = {
             let mut protocols = self.http_protocol.lock().await;
             if let Some(protocol) = protocols.get(server) {
@@ -227,75 +357,49 @@ impl UpstreamManager {
             } else {
                 let mut client = transport.lock().await;
                 let explicit_2026 = config.protocol == crate::bridge::PROTOCOL_2026;
-                let discovery = serde_json::json!({
-                    "jsonrpc":"2.0","id":"policyproxy-discover",
-                    "method":"server/discover","params":{}
-                });
-                let initialize = serde_json::json!({
-                    "jsonrpc":"2.0","id":"policyproxy-init","method":"initialize",
-                    "params":{"protocolVersion":crate::bridge::PROTOCOL_2025,"capabilities":{},"clientInfo":{"name":"mcp-policyproxy","version":env!("CARGO_PKG_VERSION")}}
-                });
-                let discovered = if explicit_2026 {
-                    client
-                        .post_with_headers(
-                            &discovery,
-                            Duration::from_secs(5),
-                            crate::bridge::PROTOCOL_2026,
-                            reqwest::header::HeaderMap::new(),
-                        )
-                        .await
-                } else {
-                    client.post(&initialize, Duration::from_secs(5)).await
-                };
-                let selected = match discovered {
-                    Ok(messages)
-                        if explicit_2026 || messages.iter().any(|m| m.get("error").is_some()) =>
-                    {
-                        let info = if explicit_2026 {
-                            Ok(messages)
-                        } else {
-                            client
-                                .post_with_headers(
-                                    &discovery,
-                                    Duration::from_secs(5),
-                                    crate::bridge::PROTOCOL_2026,
-                                    reqwest::header::HeaderMap::new(),
-                                )
-                                .await
-                        };
-                        let info = info?;
-                        let result = info
-                            .iter()
-                            .find(|m| m.get("result").is_some())
+                let selected = if explicit_2026 {
+                    let discovery = discover_2026(&mut client, self.list_timeout).await?;
+                    self.server_instructions.lock().await.insert(
+                        server.to_owned(),
+                        discovery
+                            .get("instructions")
                             .cloned()
-                            .ok_or("server/discover returned no result")?;
-                        let synthesized = crate::bridge::synthesized_initialize(&result["result"]);
-                        tracing::debug!(server, result = %synthesized, "bridged 2026 server discovery");
-                        crate::bridge::PROTOCOL_2026.to_owned()
-                    }
-                    Ok(_) => crate::bridge::PROTOCOL_2025.to_owned(),
-                    Err(error) if !explicit_2026 => {
-                        let messages = client
-                            .post_with_headers(
-                                &discovery,
-                                Duration::from_secs(5),
-                                crate::bridge::PROTOCOL_2026,
-                                reqwest::header::HeaderMap::new(),
-                            )
-                            .await
-                            .map_err(|_| error)?;
-                        if !messages.iter().any(|m| m.get("result").is_some()) {
-                            return Err("server/discover returned no result".into());
+                            .unwrap_or(Value::Null),
+                    );
+                    crate::bridge::PROTOCOL_2026.to_owned()
+                } else {
+                    let initialize = serde_json::json!({
+                        "jsonrpc":"2.0","id":"policyproxy-init","method":"initialize",
+                        "params":{"protocolVersion":crate::bridge::PROTOCOL_2025,"capabilities":{},"clientInfo":{"name":"mcp-policyproxy","version":env!("CARGO_PKG_VERSION")}}
+                    });
+                    match client.post(&initialize, self.list_timeout).await {
+                        Ok(messages) if messages.iter().any(|m| m.get("result").is_some()) => {
+                            let result =
+                                messages.iter().find(|m| m.get("result").is_some()).unwrap();
+                            self.server_instructions.lock().await.insert(
+                                server.to_owned(),
+                                result["result"]
+                                    .get("instructions")
+                                    .cloned()
+                                    .unwrap_or(Value::Null),
+                            );
+                            let initialized = serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"});
+                            let _ = client.post(&initialized, self.list_timeout).await;
+                            crate::bridge::PROTOCOL_2025.to_owned()
                         }
-                        crate::bridge::PROTOCOL_2026.to_owned()
+                        Ok(_) | Err(_) => {
+                            let discovery = discover_2026(&mut client, self.list_timeout).await?;
+                            self.server_instructions.lock().await.insert(
+                                server.to_owned(),
+                                discovery
+                                    .get("instructions")
+                                    .cloned()
+                                    .unwrap_or(Value::Null),
+                            );
+                            crate::bridge::PROTOCOL_2026.to_owned()
+                        }
                     }
-                    Err(error) => return Err(error),
                 };
-                if selected == crate::bridge::PROTOCOL_2025 {
-                    let initialized =
-                        serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"});
-                    let _ = client.post(&initialized, Duration::from_secs(5)).await;
-                }
                 protocols.insert(server.to_owned(), selected.clone());
                 selected
             }
@@ -322,51 +426,116 @@ impl UpstreamManager {
                 "Mcp-Method",
                 reqwest::header::HeaderValue::from_str(method).map_err(|e| e.to_string())?,
             );
-            if method == "tools/call"
-                && let Some(name) = message
+            // `Mcp-Method` is always required; `Mcp-Name` only accompanies
+            // methods that address a concrete primitive. The `server__`
+            // namespace is stripped before the header is written.
+            let primitive_name = match method {
+                "tools/call" => message
                     .pointer("/params/name")
                     .and_then(Value::as_str)
                     .map(str::to_owned)
-            {
-                let local = crate::protocol::split_exposed_name(&name)
-                    .map(|(_, tool)| tool.to_owned())
-                    .unwrap_or(name);
-                message["params"]["name"] = Value::String(local.clone());
+                    .map(|raw| {
+                        // The proxy normally hands upstreams the local tool
+                        // name already. Strip `server__` defensively, but
+                        // only when the prefix is this server's id so tool
+                        // names that themselves contain `__` survive.
+                        let local = match raw.split_once("__") {
+                            Some((prefix, tool)) if prefix == server => tool.to_owned(),
+                            _ => raw,
+                        };
+                        message["params"]["name"] = Value::String(local.clone());
+                        local
+                    }),
+                "prompts/get" => message
+                    .pointer("/params/name")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                "resources/read" => message
+                    .pointer("/params/uri")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                _ => None,
+            };
+            if let Some(name) = primitive_name {
                 extra_headers.insert(
                     "Mcp-Name",
-                    reqwest::header::HeaderValue::from_str(&local).map_err(|e| e.to_string())?,
+                    reqwest::header::HeaderValue::from_str(&name).map_err(|e| e.to_string())?,
                 );
             }
         }
         let timeout = if method == "tools/call" {
-            Duration::from_secs(15)
+            self.call_timeout
         } else {
-            Duration::from_secs(5)
+            self.list_timeout
         };
         let result = transport
             .lock()
             .await
             .post_with_headers(&message, timeout, &protocol, extra_headers)
             .await
-            .and_then(|messages| {
-                messages
-                    .into_iter()
-                    .find(|m| m.get("id") == Some(&message["id"]))
-                    .ok_or_else(|| {
-                        "HTTP upstream returned no matching JSON-RPC response".to_owned()
-                    })
+            .map(|messages| {
+                let mut response = None;
+                let mut notifications = Vec::new();
+                let expected_id = message.get("id");
+                for message in messages {
+                    if message.get("id") == expected_id {
+                        response = Some(message);
+                    } else if message.get("method").is_some() {
+                        notifications.push(message);
+                    }
+                }
+                (response, notifications)
             });
-        let mut breakers = self.http_breakers.lock().await;
-        let breaker = breakers
-            .entry(server.to_owned())
-            .or_insert_with(|| crate::bridge::CircuitBreaker::new(3, Duration::from_secs(30)));
-        if result.is_ok() {
-            breaker.success();
-        } else if breaker_permitted {
-            breaker.transport_failure();
+        let (response, notifications) = result?;
+        if !notifications.is_empty() {
+            self.notifications.lock().await.extend(
+                notifications
+                    .into_iter()
+                    .map(|message| (server.to_owned(), message)),
+            );
         }
-        result
+        response.ok_or_else(|| "HTTP upstream returned no matching JSON-RPC response".to_owned())
     }
+}
+
+async fn terminate(process: &mut StdioProcess) {
+    #[cfg(unix)]
+    if let Some(pid) = process.child.id() {
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(pid as i32),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = process.child.kill().await;
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(2), process.child.wait()).await;
+}
+
+async fn discover_2026(client: &mut HttpTransport, timeout: Duration) -> Result<Value, String> {
+    let message = serde_json::json!({
+        "jsonrpc":"2.0","id":"policyproxy-discover",
+        "method":"server/discover","params":{}
+    });
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        "Mcp-Method",
+        reqwest::header::HeaderValue::from_static("server/discover"),
+    );
+    let responses = client
+        .post_with_headers(&message, timeout, crate::bridge::PROTOCOL_2026, headers)
+        .await?;
+    let response = responses
+        .iter()
+        .find(|response| response.get("id") == Some(&message["id"]))
+        .ok_or("server/discover returned no matching JSON-RPC response")?;
+    if response.get("error").is_some() {
+        return Err("server/discover rejected".into());
+    }
+    Ok(crate::bridge::synthesized_initialize(
+        response.get("result").unwrap_or(&Value::Null),
+    ))
 }
 
 fn resolve_env(value: &str, file_vars: &HashMap<String, String>) -> Result<String, String> {
