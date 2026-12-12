@@ -79,6 +79,24 @@ impl Proxy {
         for directory in policy::managed_state_directories(&base) {
             raw_protected.extend(policy::managed_peer_paths(&directory));
         }
+        let registry = config
+            .state_registry
+            .clone()
+            .or_else(policy::default_registry_path);
+        if let Some(registry) = &registry {
+            raw_protected.push(registry.to_string_lossy().into_owned());
+            raw_protected.extend(policy::read_registry_paths(registry));
+        }
+        let mut protected = policy::canonical_protected_paths(&raw_protected);
+        protected.bases.push(
+            std::fs::canonicalize(&base)
+                .unwrap_or_else(|_| base.clone())
+                .to_string_lossy()
+                .into_owned(),
+        );
+        if let Some(root) = policy::default_state_root() {
+            protected.protect_root(&root);
+        }
         Self {
             config: Arc::new(config),
             lockfile: Arc::new(lockfile),
@@ -86,7 +104,7 @@ impl Proxy {
             session: Arc::new(Mutex::new(Session::default())),
             dlp,
             audit: AuditLog::new(audit_path.clone()),
-            protected: policy::canonical_protected_paths(&raw_protected),
+            protected,
             client_rpc: None,
             surface_signatures: Mutex::new(HashMap::new()),
         }
@@ -431,6 +449,7 @@ impl Proxy {
         server: &str,
         tool: &str,
         params: &Value,
+        schema: Option<&Value>,
     ) -> Result<(Value, usize), Value> {
         let outbound = self
             .dlp
@@ -497,7 +516,13 @@ impl Proxy {
             .get(server)
             .map(policy::server_path_bases)
             .unwrap_or_default();
-        if policy::self_protect_with_bases(&final_params, &self.protected, tool, &server_bases) {
+        if policy::self_protect_with_bases_and_schema(
+            &final_params,
+            &self.protected,
+            tool,
+            &server_bases,
+            schema,
+        ) {
             self.audit_denied(
                 "call",
                 Some(server),
@@ -588,7 +613,7 @@ impl Proxy {
             // File-backed resources are another path into the filesystem:
             // apply the same path policy as tools (deny_tools that deny read
             // tools plus every arg_constraint) after URI normalization.
-            if method == "resources/read" && name.starts_with("file:") {
+            if method == "resources/read" && policy::is_file_uri(name) {
                 let Some(path) = policy::normalize_file_uri(name) else {
                     self.audit_denied(
                         "read",
@@ -610,7 +635,7 @@ impl Proxy {
             }
             // prompts/get arguments and resources/read URIs are egress
             // channels too: run the same pre-call guard as tools/call.
-            let safe_params = match self.outbound_guard(&id, server, method, params).await {
+            let safe_params = match self.outbound_guard(&id, server, method, params, None).await {
                 Ok((safe, _redactions)) => safe,
                 Err(response) => return response,
             };
@@ -1005,11 +1030,14 @@ impl Proxy {
         // Deterministic guards run BEFORE any user prompt: a call that DLP,
         // self-protect or arg_constraints already deny must never interrupt
         // the user with an elicitation dialog.
-        let (final_args, outbound_redactions) =
-            match self.outbound_guard(&id, server, tool, &args).await {
-                Ok((safe, redactions)) => (safe, redactions),
-                Err(response) => return response,
-            };
+        let input_schema = catalog.as_ref().and_then(|tool| tool.get("inputSchema"));
+        let (final_args, outbound_redactions) = match self
+            .outbound_guard(&id, server, tool, &args, input_schema)
+            .await
+        {
+            Ok((safe, redactions)) => (safe, redactions),
+            Err(response) => return response,
+        };
         if !policy::constraints_allow(config, tool, &final_args) {
             self.audit_denied(
                 "call",

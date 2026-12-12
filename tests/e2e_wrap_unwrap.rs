@@ -420,6 +420,72 @@ fn project_only_and_global_wraps_with_default_names_do_not_collide() {
 }
 
 #[test]
+fn registry_protects_managed_state_across_working_directories() {
+    use mcp_policyproxy::{config::Config, lockfile::Lockfile, policy, proxy::Proxy};
+
+    let root = tempfile::tempdir().unwrap();
+    let dir_a = root.path().join("projA");
+    let dir_b = root.path().join("projB");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+    let policy_a = dir_a.join("policy.yaml");
+    let env_a = dir_a.join("policy-cursor.env.json");
+    let lock_a = dir_a.join("mcp-lock-a.json");
+    let policy_b = dir_b.join("policy.yaml");
+    let env_b = dir_b.join("policy-b.env.json");
+    let lock_b = dir_b.join("mcp-lock-b.json");
+    for path in [&policy_a, &env_a, &lock_a, &policy_b, &env_b, &lock_b] {
+        fs::write(path, b"{}").unwrap();
+    }
+    let registry = root.path().join("state/registry.json");
+    policy::register_paths(
+        &registry,
+        &[
+            policy_a.to_string_lossy().into_owned(),
+            env_a.to_string_lossy().into_owned(),
+            lock_a.to_string_lossy().into_owned(),
+            policy_b.to_string_lossy().into_owned(),
+            env_b.to_string_lossy().into_owned(),
+            lock_b.to_string_lossy().into_owned(),
+        ],
+    )
+    .unwrap();
+
+    let config = Config {
+        state_registry: Some(registry),
+        ..Config::default()
+    };
+    let proxy = Proxy::new(
+        config,
+        Lockfile {
+            version: 1,
+            ..Lockfile::default()
+        },
+        policy_a,
+    );
+    for peer in [&policy_b, &env_b, &lock_b] {
+        assert!(
+            proxy
+                .protected
+                .files
+                .iter()
+                .any(|path| path.ends_with(&peer.to_string_lossy().to_string())),
+            "registry peer not protected: {}",
+            peer.display()
+        );
+        assert!(
+            policy::self_protect(
+                &serde_json::json!({"path": peer}),
+                &proxy.protected,
+                "read_file"
+            ),
+            "registry peer readable: {}",
+            peer.display()
+        );
+    }
+}
+
+#[test]
 fn resolves_client_paths_for_supported_ides() {
     let explicit = PathBuf::from("/tmp/explicit-mcp.json");
     assert_eq!(

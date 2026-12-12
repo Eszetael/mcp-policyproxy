@@ -398,11 +398,18 @@ async fn read_only_allowlist_and_readonly_hint_are_enforced() {
 #[tokio::test]
 async fn arg_constraints_and_self_protect_run_on_forwarded_bytes() {
     let harness = harness(|config| {
-        config.servers.get_mut("mock").unwrap().arg_constraints = vec![ArgConstraint {
-            tool: "echo".into(),
-            pointer: "/sql".into(),
-            deny_regex: r"(?i)\b(drop|delete|truncate)\b".into(),
-        }];
+        config.servers.get_mut("mock").unwrap().arg_constraints = vec![
+            ArgConstraint {
+                tool: "echo".into(),
+                pointer: "/sql".into(),
+                deny_regex: r"(?i)\b(drop|delete|truncate)\b".into(),
+            },
+            ArgConstraint {
+                tool: "read_file".into(),
+                pointer: "/path".into(),
+                deny_regex: r"(?i)\.env$".into(),
+            },
+        ];
     });
     let denied = call(&harness.proxy, "echo", json!({"sql":"DROP TABLE users"})).await;
     assert_eq!(denied["error"]["code"], -32001, "{denied:?}");
@@ -412,6 +419,18 @@ async fn arg_constraints_and_self_protect_run_on_forwarded_bytes() {
             .unwrap()
             .contains("constraint")
     );
+    // Control/whitespace tricks cannot skip a path constraint.
+    for path in ["/data/.env\t", "/data/.env\r", "/data/.env ", "/data/.env"] {
+        let denied = call(&harness.proxy, "read_file", json!({"path": path})).await;
+        assert_eq!(denied["error"]["code"], -32001, "{path:?}: {denied:?}");
+    }
+    let allowed = call(
+        &harness.proxy,
+        "read_file",
+        json!({"path": "/data/report.txt"}),
+    )
+    .await;
+    assert_eq!(allowed["result"]["content"][0]["text"], "ok", "{allowed:?}");
 
     let config_path = harness
         .proxy
@@ -636,6 +655,52 @@ async fn upstream_jsonrpc_errors_preserve_code_and_audit_as_error() {
 }
 
 #[tokio::test]
+async fn ordinary_strings_are_not_treated_as_protected_paths() {
+    let harness = harness(|_| {});
+    for text in [
+        "settings.json",
+        "policy.yaml",
+        "mcp.json",
+        "audit.jsonl",
+        "secrets.json",
+    ] {
+        let response = call(&harness.proxy, "echo", json!({"message": text})).await;
+        assert_eq!(
+            response["result"]["content"][0]["text"], "ok",
+            "{text}: {response:?}"
+        );
+    }
+    let response = call(&harness.proxy, "echo", json!({"name": ".config"})).await;
+    assert_eq!(
+        response["result"]["content"][0]["text"], "ok",
+        "{response:?}"
+    );
+    // A bare project filename in a path argument is not a protected path.
+    let response = call(
+        &harness.proxy,
+        "read_file",
+        json!({"path": "settings.json"}),
+    )
+    .await;
+    assert_eq!(
+        response["result"]["content"][0]["text"], "ok",
+        "{response:?}"
+    );
+    let protected = harness
+        .proxy
+        .protected
+        .files
+        .iter()
+        .find(|path| path.ends_with("policy.yaml"))
+        .expect("protected policy")
+        .clone();
+    let response = call(&harness.proxy, "echo", json!({"message": protected})).await;
+    assert_eq!(response["error"]["code"], -32001, "{response:?}");
+    let response = call(&harness.proxy, "echo", json!({"path": protected})).await;
+    assert_eq!(response["error"]["code"], -32001, "{response:?}");
+}
+
+#[tokio::test]
 async fn relative_paths_resolve_against_the_upstream_working_directory() {
     let server_root = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(server_root.path().join(".cursor")).unwrap();
@@ -679,6 +744,11 @@ async fn file_resource_uris_cannot_bypass_path_policy() {
         .clone();
     let encoded = protected.replacen("policy.yaml", "%70olicy.yaml", 1);
     let base = format!("file://{protected}");
+    let parent = std::path::Path::new(&protected)
+        .parent()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
     let uris = [
         base.clone(),
         format!("file://localhost{protected}"),
@@ -686,6 +756,12 @@ async fn file_resource_uris_cannot_bypass_path_policy() {
         format!("{base}#fragment"),
         format!("file://localhost{encoded}"),
         format!("file://{encoded}?a=b#c"),
+        format!("{base}\t"),
+        format!("{base}\r"),
+        format!("{base} "),
+        format!("file://{parent}/x\\..\\policy.yaml"),
+        format!("file://{parent}/%2e%2e/policy.yaml"),
+        format!("file://{parent}/policy.yaml%00"),
     ];
     for uri in uris {
         let response = base_harness
@@ -696,11 +772,9 @@ async fn file_resource_uris_cannot_bypass_path_policy() {
             }))
             .await;
         assert_eq!(response[0]["error"]["code"], -32001, "{uri}: {response:?}");
+        let message = response[0]["error"]["message"].as_str().unwrap();
         assert!(
-            response[0]["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("self-protect"),
+            message.contains("self-protect") || message.contains("invalid file resource URI"),
             "{uri}: {response:?}"
         );
     }

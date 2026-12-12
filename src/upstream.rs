@@ -391,9 +391,9 @@ impl UpstreamManager {
             None => HashMap::new(),
         };
         // `${VAR}`/`${VAR:-default}` must keep working after `wrap` moved a
-        // literal value into the generated env file. Only whole-argument
-        // references are expanded so shell scripts/templates keep their own
-        // `${...}` syntax.
+        // literal value into the generated env file. Embedded references
+        // expand too; unknown/malformed ones stay literal so shell scripts and
+        // templates keep their own `${...}` syntax.
         let program = resolve_arg(program, &file_vars);
         let mut command = tokio::process::Command::new(&program);
         command
@@ -842,20 +842,12 @@ fn resolve_env(value: &str, file_vars: &HashMap<String, String>) -> Result<Strin
     Ok(expand_env(value, file_vars, 0))
 }
 
-/// Command arguments are expanded only when the entire argument is one
-/// `${...}`/`$${...}` reference. Embedded `${...}` belongs to the upstream
-/// program (a shell script, a template, ...) and must reach it untouched.
+/// Command arguments are expanded like `env` values, including embedded
+/// `${VAR}`/`${env:VAR}`/`${VAR:-default}` references. Unknown/malformed
+/// references and `$${...}` escapes stay literal, so shell/template syntax
+/// that the proxy does not know still reaches the child untouched.
 fn resolve_arg(arg: &str, file_vars: &HashMap<String, String>) -> String {
-    if arg.starts_with("${") && arg.ends_with('}') {
-        let inner = &arg[2..arg.len() - 1];
-        if !inner.contains('{') && !inner.contains('}') {
-            return expand_env(arg, file_vars, 0);
-        }
-    }
-    if arg.starts_with("$${") && arg.ends_with('}') {
-        return expand_env(arg, file_vars, 0);
-    }
-    arg.to_owned()
+    expand_env(arg, file_vars, 0)
 }
 
 fn expand_env(value: &str, file_vars: &HashMap<String, String>, depth: usize) -> String {
@@ -997,14 +989,24 @@ mod tests {
     }
 
     #[test]
-    fn only_whole_argument_references_are_expanded() {
+    fn embedded_argument_references_expand_but_unknown_and_literal_values_survive() {
         let mut vars = HashMap::new();
         vars.insert("FILE_VAR".to_string(), "file-value".to_string());
+        vars.insert("EMPTY".to_string(), String::new());
         assert_eq!(resolve_arg("${FILE_VAR}", &vars), "file-value");
         assert_eq!(resolve_arg("${MISSING_ARG:-fallback}", &vars), "fallback");
         assert_eq!(resolve_arg("plain", &vars), "plain");
-        // Shell/template syntax embedded in an argument must reach the child.
+        // Claude Code/Cursor-style embedded references expand.
+        assert_eq!(resolve_arg("--x=${FILE_VAR}", &vars), "--x=file-value");
+        assert_eq!(
+            resolve_arg("Authorization: Bearer ${FILE_VAR}", &vars),
+            "Authorization: Bearer file-value"
+        );
+        assert_eq!(resolve_arg("${FILE_VAR}/sub", &vars), "file-value/sub");
+        assert_eq!(resolve_arg("${EMPTY}", &vars), "");
+        // Unknown/malformed shell syntax is untouched.
         assert_eq!(resolve_arg("X=1; echo ${X}", &vars), "X=1; echo ${X}");
+        assert_eq!(resolve_arg("pa${ss", &vars), "pa${ss");
         assert_eq!(resolve_arg("$${FILE_VAR}", &vars), "${FILE_VAR}");
     }
 }

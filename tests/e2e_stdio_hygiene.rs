@@ -338,7 +338,7 @@ while IFS= read -r line; do
       printf '%s\n' '{"jsonrpc":"2.0","id":"mcp-policyproxy-init","result":{}}'
       ;;
     *'"method":"tools/list"'*)
-      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[],\"echo\":\"$EMPTY|$LITERAL|$PARTIAL|$MISSING|$1|$2\"}}"
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[],\"echo\":\"$EMPTY|$LITERAL|$PARTIAL|$MISSING|$1|$2|$3\"}}"
       ;;
   esac
 done
@@ -356,6 +356,7 @@ done
             "x".into(),
             "prefix${X}suffix".into(),
             "${TOKEN}".into(),
+            "--x=${TOKEN}".into(),
         ],
         env,
         env_file: Some(secrets),
@@ -367,7 +368,7 @@ done
         .await
         .unwrap();
     assert_eq!(
-        response["result"]["echo"], "|pa${ss|Pa${w0rd}!|${UNSET_X}|prefix${X}suffix|tok",
+        response["result"]["echo"], "|pa${ss|Pa${w0rd}!|${UNSET_X}|prefix${X}suffix|tok|--x=tok",
         "{response:?}"
     );
     manager.shutdown().await;

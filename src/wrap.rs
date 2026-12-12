@@ -20,18 +20,30 @@ pub struct WrapResult {
 }
 
 pub fn wrap(path: &Path, policy_path: &Path, env_path: &Path) -> Result<WrapResult, String> {
-    wrap_with_options(path, policy_path, env_path, false, "file")
+    wrap_internal(path, policy_path, env_path, false, "file", false)
 }
 
 /// `client` is only used for metadata/default filenames; it never changes
 /// enforcement. `force` allows replacing files that were generated for a
-/// different client config.
+/// different client config. The CLI path also registers all managed state in
+/// the per-user registry; library callers/tests opt out.
 pub fn wrap_with_options(
     path: &Path,
     policy_path: &Path,
     env_path: &Path,
     force: bool,
     client: &str,
+) -> Result<WrapResult, String> {
+    wrap_internal(path, policy_path, env_path, force, client, true)
+}
+
+fn wrap_internal(
+    path: &Path,
+    policy_path: &Path,
+    env_path: &Path,
+    force: bool,
+    client: &str,
+    register: bool,
 ) -> Result<WrapResult, String> {
     let client_path = absolute_path(path)?;
     let client_source = client_path.to_string_lossy().into_owned();
@@ -82,6 +94,7 @@ pub fn wrap_with_options(
     let mut skipped_oauth = Vec::new();
     let mut warnings = env_warning.into_iter().collect::<Vec<_>>();
     let mut generated = Vec::new();
+    let mut generated_locks = Vec::new();
     let mut rewritten_locations = Vec::new();
     for (location, namespace, servers) in server_maps {
         // Per-client/per-project policy and lockfile names: two clients wrapped
@@ -106,6 +119,7 @@ pub fn wrap_with_options(
             "{:x}",
             Sha256::digest(format!("{}|{namespace}", project_policy.to_string_lossy()).as_bytes())
         );
+        let lock_name = format!("mcp-lock-{}.json", &lock_hash[..8]);
         let mut policy_servers = Map::new();
         let mut replacements = Map::new();
         let mut wrapped_any = false;
@@ -215,7 +229,7 @@ pub fn wrap_with_options(
                 "defaults":{"on_error":"deny","max_frame_bytes":16777216},
                 // Every generated policy gets its OWN lockfile (per client and
                 // per project) so wrapping two clients never collides.
-                "lockfile":{"path":format!("mcp-lock-{}.json", &lock_hash[..8])},
+                "lockfile":{"path":lock_name.clone()},
                 "lazy_loading":{"mode":"off"},
                 "dlp":{"inbound_mode":"taint_only","outbound_mode":"redact","max_scan_bytes":2097152},
                 // Opt-in taint: empty rules keep wrap-generated policies
@@ -229,10 +243,16 @@ pub fn wrap_with_options(
                     "source":client_source.clone(),
                     "client":client,
                     "env_file":env_path.to_string_lossy(),
-                    "lockfile":format!("mcp-lock-{}.json", &lock_hash[..8])
+                    "lockfile":lock_name.clone()
                 },
                 "servers":policy_servers
             });
+            generated_locks.push(
+                project_policy
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join(&lock_name),
+            );
             generated.push((
                 project_policy,
                 serde_json::to_vec_pretty(&policy).map_err(|e| e.to_string())?,
@@ -287,6 +307,27 @@ pub fn wrap_with_options(
         &client_path,
         &serde_json::to_vec_pretty(&document).map_err(|e| e.to_string())?,
     )?;
+    if register {
+        let mut managed = vec![
+            client_source.clone(),
+            backup.to_string_lossy().into_owned(),
+            env_path.to_string_lossy().into_owned(),
+        ];
+        managed.extend(
+            policy_paths
+                .iter()
+                .chain(generated_locks.iter())
+                .map(|path| path.to_string_lossy().into_owned()),
+        );
+        if let Some(registry) = crate::policy::default_registry_path()
+            && let Err(error) = crate::policy::register_paths(&registry, &managed)
+        {
+            warnings.push(format!(
+                "could not update managed-state registry {}: {error}",
+                registry.display()
+            ));
+        }
+    }
     Ok(WrapResult {
         policy_path: primary_policy,
         policy_paths,
@@ -452,10 +493,7 @@ fn resolve_env_path(requested: PathBuf) -> (PathBuf, Option<String>) {
         .file_name()
         .map(std::ffi::OsStr::to_os_string)
         .unwrap_or_else(|| "secrets.json".into());
-    let fallback = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .map(|base| base.join("mcp-policyproxy").join(&file_name));
+    let fallback = crate::policy::default_state_root().map(|root| root.join(&file_name));
     match fallback {
         Some(path) if !inside_git_repo(&path) => {
             let warning = format!(

@@ -98,10 +98,10 @@ mcp-policyproxy unwrap --claude-code
   `${ENV_VAR}` from the generated policy; if the requested env file is inside a
   Git repository it is moved to the platform config directory when possible.
   `${VAR}`, `${env:VAR}` and `${VAR:-default}` references in env, HTTP headers
-  and whole `cmd` arguments are expanded recursively at spawn time; embedded
-  `${...}` in a shell script or template is left untouched, `$${...}` escapes
-  expansion, and empty/unknown/malformed client values are passed through
-  instead of failing startup;
+  and `cmd` arguments (including embedded forms such as `--token=${VAR}`) are
+  expanded recursively at spawn time; unknown/malformed references and
+  `${...}` inside a shell script stay literal, `$${...}` escapes expansion, and
+  empty client values are passed through instead of failing startup;
 - gives every generated policy its own `mcp-lock-<hash>.json` (per client and
   per project) so lockfiles never collide;
 - protects the wrapped client config and its `.bak` backup through the
@@ -248,10 +248,12 @@ What the policy enforces:
 the upstream `cmd` array. All four list methods follow `nextCursor` and the
 merged catalog is pinned/verified, so page 2+ tools cannot appear unverified.
 A `resources/read` URI that matches a pinned `uriTemplate` is served through
-the normal policy/DLP/taint path. File-backed (`file:`) URIs are normalized
-(empty/`localhost` host stripped, percent-decoded, query/fragment removed) and
-the result is checked against self-protect plus the path side of the server
-policy: `deny_tools` patterns that deny the equivalent read tools and every
+the normal policy/DLP/taint path. File-backed (`file:`) URIs go through the
+same strict path validator as tool arguments: controls (TAB/CR/NUL), leading
+or trailing whitespace, backslashes, encoded separators/dots, non-local hosts,
+query/fragment and non-round-tripping paths are rejected. The normalized path
+is then checked against self-protect plus the path side of the server policy:
+`deny_tools` patterns that deny the equivalent read tools and every
 `arg_constraints` deny regex apply to file resources too. Unpinned, added or changed surfaces are
 quarantined. Upstream
 `notifications/tools|prompts|resources/list_changed` triggers a re-fetch and
@@ -272,23 +274,32 @@ mode `block` denies the call; `redact` replaces matches. Inbound mode
 
 ### Self-protect
 
-Calls whose decoded arguments reference the proxy's own policy, lockfile, env
-file, `audit.jsonl`, a wrapped client config, or its `.bak` backup are
-rejected. File matching is exact after `~`, relative, `..`, `file://` and
-symlink normalization, so unrelated siblings such as `other/policy.yaml` stay
-readable. Relative paths are resolved against the proxy cwd, the upstream
-server's `cwd` and absolute command roots, `$HOME` and the protected tree; a
-relative tail that matches a protected path is denied when the base is
-unknowable. The containing directory and its parent chain are also protected
-against destructive tools (`move_file`, `rename`, `delete`, ...), so moving or
-renaming a directory cannot carry the policy away; listing or reading a
-directory is still allowed. Known client configs (`~/.claude.json`,
-`~/.claude/settings.json`, `~/.cursor/mcp.json`, Claude Desktop) are protected
-even for hand-written policies, and extra paths can be listed in
-`protected_paths`. Every `wrap`-managed policy, env file and lockfile in the
-shared config directory is protected too, so one client's proxy cannot read or
-rewrite another client's state. Matching also covers NFKC/zero-width variants,
-URL-encoded and base64-decoded candidates.
+Calls are checked only for arguments that are paths: a path-like key (`path`,
+`file`, `uri`, `dir`, ...), a tool-schema hint (`format: uri/path` or a
+path/file/uri description), or a value that is itself path-shaped. Ordinary
+text such as `"settings.json"` or `"policy.yaml"` in a message is left alone.
+Every candidate goes through one strict path/URI validator: controls
+(TAB/CR/NUL), leading/trailing whitespace, backslashes, encoded separators or
+dots (including double encoding), non-local `file:` hosts, query/fragment and
+paths that do not round-trip are rejected. Only then is the canonical full
+path matched, so unrelated siblings such as `other/policy.yaml` stay readable.
+Relative paths are resolved against the proxy cwd, the upstream server's `cwd`
+and absolute command roots, `$HOME` and the config directory; a multi-component
+relative tail can still deny a protected path when the base is unknowable, but
+a bare filename is not treated as a protected path. The containing directory
+and its parent chain are protected against destructive tools (`move_file`,
+`rename`, `delete`, ...), so moving or renaming a directory cannot carry the
+policy away; listing or reading a directory is still allowed. Known client
+configs (`~/.claude.json`, `~/.claude/settings.json`, `~/.cursor/mcp.json`,
+Claude Desktop) are protected even for hand-written policies, and extra paths
+can be listed in `protected_paths`.
+
+`wrap` keeps a registry (`<user config>/mcp-policyproxy/registry.json`) of all
+managed policies, env files, lockfiles, backups and client configs. Every proxy
+loads that registry and protects both its entries and the whole application
+state root, so clients wrapped from different projects or from inside a Git
+repository cannot read or rewrite each other's state. Matching also covers
+NFKC/zero-width variants and URL-encoded/base64-decoded candidates.
 
 ### Lazy loading
 
@@ -360,9 +371,10 @@ high-confidence credentials. It is **not a sandbox**:
 - Directory move/rename/delete protection relies on destructive tool names
   (`move`, `rename`, `delete`, `remove`, `unlink`, `trash`); a malicious server
   can hide such an operation behind an innocuous tool name.
-- Relative protected-path matching is fail-closed: an ambiguous bare filename
-  (`secrets.json`) is denied even when the server would resolve it elsewhere,
-  and file-resource `deny_tools` mapping recognizes common read-tool names.
+- Relative protected-path matching is fail-closed for multi-component paths,
+  but a bare ambiguous filename (`secrets.json`) in an unknown working
+  directory is not matched; file-resource `deny_tools` mapping recognizes
+  common read-tool names.
 - Upstream servers run with your user privileges. The proxy scrubs the child
   environment and isolates Unix process groups, but it does not use containers,
   seccomp or a separate UID.

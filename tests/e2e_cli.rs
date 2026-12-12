@@ -146,6 +146,7 @@ fn wrap_unwrap_round_trip_emits_single_proxy_entry() {
 
     let output = Command::new(binary())
         .args(["wrap", "--file", client.to_str().unwrap()])
+        .env("MCP_POLICYPROXY_STATE_DIR", dir.path().join("state"))
         .args(["--policy", "policy.yaml", "--env-file", "secrets.json"])
         .current_dir(dir.path())
         .output()
@@ -198,6 +199,7 @@ fn wrap_unwrap_round_trip_emits_single_proxy_entry() {
     // wrap -> unwrap -> wrap must succeed cleanly.
     let output = Command::new(binary())
         .args(["wrap", "--file", client.to_str().unwrap()])
+        .env("MCP_POLICYPROXY_STATE_DIR", dir.path().join("state"))
         .args(["--policy", "policy.yaml", "--env-file", "secrets.json"])
         .current_dir(dir.path())
         .output()
@@ -222,6 +224,7 @@ fn wrap_defaults_are_per_client_and_never_overwrite() {
     for path in [&a, &b] {
         let output = Command::new(binary())
             .args(["wrap", "--file", path.to_str().unwrap()])
+            .env("MCP_POLICYPROXY_STATE_DIR", dir.path().join("state"))
             .current_dir(dir.path())
             .output()
             .unwrap();
@@ -270,6 +273,7 @@ fn wrap_defaults_are_per_client_and_never_overwrite() {
     }
     let output = Command::new(binary())
         .args(["wrap", "--file", a.to_str().unwrap()])
+        .env("MCP_POLICYPROXY_STATE_DIR", dir.path().join("state"))
         .args(["--policy", "shared.yaml", "--env-file", "shared.env.json"])
         .current_dir(dir.path())
         .output()
@@ -283,6 +287,7 @@ fn wrap_defaults_are_per_client_and_never_overwrite() {
     assert!(output.status.success(), "{output:?}");
     let refused = Command::new(binary())
         .args(["wrap", "--file", b.to_str().unwrap()])
+        .env("MCP_POLICYPROXY_STATE_DIR", dir.path().join("state"))
         .args(["--policy", "shared.yaml", "--env-file", "shared.env.json"])
         .current_dir(dir.path())
         .output()
@@ -295,6 +300,7 @@ fn wrap_defaults_are_per_client_and_never_overwrite() {
     );
     let forced = Command::new(binary())
         .args(["wrap", "--file", b.to_str().unwrap()])
+        .env("MCP_POLICYPROXY_STATE_DIR", dir.path().join("state"))
         .args(["--policy", "shared.yaml", "--env-file", "shared.env.json"])
         .arg("--force")
         .current_dir(dir.path())
@@ -361,6 +367,107 @@ done
     let tools = lockfile["tools"].as_object().unwrap();
     assert!(tools.contains_key("page::first"), "{tools:?}");
     assert!(tools.contains_key("page::second"), "{tools:?}");
+}
+
+#[test]
+fn wrap_registers_state_across_directories() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let mut expected = Vec::new();
+    for name in ["projA", "projB"] {
+        let dir = root.path().join(name);
+        fs::create_dir_all(&dir).unwrap();
+        let client = dir.join("client.json");
+        fs::write(
+            &client,
+            serde_json::to_vec(&serde_json::json!({
+                "mcpServers": {name: {"command": "node", "env": {"TOKEN": name}}}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let command = vec![
+            "wrap".to_string(),
+            "--file".to_string(),
+            client.to_string_lossy().into_owned(),
+            "--policy".to_string(),
+            "policy.yaml".to_string(),
+            "--env-file".to_string(),
+            "secrets.json".to_string(),
+        ];
+        let output = Command::new(binary())
+            .args(command)
+            .current_dir(&dir)
+            .env("MCP_POLICYPROXY_STATE_DIR", &state)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        expected.push(dir.join("policy.yaml"));
+        expected.push(dir.join("secrets.json"));
+    }
+    let registry: Value =
+        serde_json::from_slice(&fs::read(state.join("registry.json")).unwrap()).unwrap();
+    let paths = registry["paths"].as_array().unwrap();
+    for path in expected {
+        assert!(
+            paths
+                .iter()
+                .any(|entry| entry.as_str() == Some(&path.to_string_lossy())),
+            "missing {} in registry: {paths:?}",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn wrap_inside_git_repo_moves_env_to_state_root_and_registers_it() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    fs::create_dir_all(project.join(".git")).unwrap();
+    let state = root.path().join("state");
+    let client = project.join("client.json");
+    fs::write(
+        &client,
+        serde_json::to_vec(&serde_json::json!({
+            "mcpServers": {"local": {"command": "node", "env": {"TOKEN": "secret"}}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let output = Command::new(binary())
+        .args(["wrap", "--file", client.to_str().unwrap()])
+        .args(["--policy", "policy.yaml", "--env-file", "secrets.json"])
+        .current_dir(&project)
+        .env("MCP_POLICYPROXY_STATE_DIR", &state)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let moved_env = state.join("secrets.json");
+    assert!(moved_env.exists(), "env not moved under state root");
+    let policy: Value =
+        serde_json::from_slice(&fs::read(project.join("policy.yaml")).unwrap()).unwrap();
+    assert_eq!(
+        policy["servers"]["local"]["env_file"],
+        moved_env.to_string_lossy().as_ref()
+    );
+    let registry: Value =
+        serde_json::from_slice(&fs::read(state.join("registry.json")).unwrap()).unwrap();
+    assert!(
+        registry["paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry.as_str() == Some(&moved_env.to_string_lossy())),
+        "{registry}"
+    );
 }
 
 #[test]

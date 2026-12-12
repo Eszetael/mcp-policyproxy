@@ -30,6 +30,21 @@ pub fn constraints_allow(server: &ServerConfig, tool: &str, arguments: &Value) -
         let Ok(re) = regex::Regex::new(&constraint.deny_regex) else {
             return false;
         };
+        // Path-shaped constraints go through the same strict validator as
+        // tools/resources, so control chars, whitespace tricks, backslashes
+        // and encoded separators fail closed instead of skipping the regex.
+        if constraint_targets_path(constraint, tool) && constraint_value_is_path(&text) {
+            let Ok(normalized) = validate_path_argument(&text) else {
+                return false;
+            };
+            if decoded_candidates(&normalized)
+                .iter()
+                .any(|candidate| re.is_match(candidate))
+            {
+                return false;
+            }
+            continue;
+        }
         if decoded_candidates(&text)
             .iter()
             .any(|candidate| re.is_match(candidate))
@@ -40,21 +55,47 @@ pub fn constraints_allow(server: &ServerConfig, tool: &str, arguments: &Value) -
     true
 }
 
-/// Tripwire: reject any tool call whose decoded arguments reference the
-/// proxy's own config, lockfile, env_file, audit paths or another client's
-/// managed state.
+fn constraint_targets_path(constraint: &crate::config::ArgConstraint, tool: &str) -> bool {
+    let pointer = constraint.pointer.to_ascii_lowercase();
+    let tool = tool.to_ascii_lowercase();
+    pointer.contains("path")
+        || pointer.contains("file")
+        || pointer.contains("uri")
+        || pointer.contains("dir")
+        || pointer.contains("root")
+        || pointer.contains("cwd")
+        || pointer.contains("target")
+        || tool.contains("file")
+        || tool.contains("read")
+        || tool.contains("write")
+        || tool.contains("move")
+        || tool.contains("copy")
+        || tool.contains("delete")
+}
+
+fn constraint_value_is_path(text: &str) -> bool {
+    text.contains('/')
+        || text.contains('\\')
+        || text.starts_with('~')
+        || is_file_uri(text)
+        || text.trim() != text
+        || text.chars().any(char::is_control)
+}
+
+/// Tripwire: reject any tool call whose arguments contain a path (or a
+/// path-shaped value) that references the proxy's own config, lockfile,
+/// env_file, audit paths or another client's managed state.
 ///
-/// File matches are exact after `~`/relative/`..`/`file://`/symlink
-/// normalization, never substrings, so unrelated siblings such as
-/// `other/policy.yaml` stay usable. Relative paths are resolved against every
-/// plausible base (proxy cwd, the upstream server cwd/command roots, `$HOME`
-/// and the protected tree), and a relative tail that matches a protected path
-/// is denied when the base is unknowable. Directory matches cover the
-/// containing directory and its parent chain (a `move_file ~` would otherwise
-/// move the policy away). Directory checks run only for tool names that look
-/// destructive; reading/listing a directory must remain possible.
+/// Only path arguments are inspected: a path-like JSON key (`path`, `file`,
+/// `uri`, `dir`, ...), a schema hint (`format: uri/path` or a path/file/uri
+/// description), or a value that is itself path-shaped (absolute, `~`,
+/// `file:`, contains a separator). Ordinary text such as `"settings.json"` or
+/// `"policy.yaml"` in a message is left alone. Every candidate goes through
+/// `validate_path_argument`, which fails closed on controls, whitespace
+/// tricks, backslashes, encoded separators/dots, non-local hosts and
+/// non-round-tripping paths; only then are canonical full paths matched.
 pub fn self_protect(arguments: &Value, protected: &ProtectedPaths, tool: &str) -> bool {
-    self_protect_with_bases(arguments, protected, tool, &[])
+    self_protect_with_bases_and_schema(arguments, protected, tool, &[], None)
 }
 
 pub fn self_protect_with_bases(
@@ -63,20 +104,33 @@ pub fn self_protect_with_bases(
     tool: &str,
     extra_bases: &[String],
 ) -> bool {
+    self_protect_with_bases_and_schema(arguments, protected, tool, extra_bases, None)
+}
+
+pub fn self_protect_with_bases_and_schema(
+    arguments: &Value,
+    protected: &ProtectedPaths,
+    tool: &str,
+    extra_bases: &[String],
+    schema: Option<&Value>,
+) -> bool {
     fn scan(
-        v: &Value,
+        value: &Value,
+        key: Option<&str>,
+        schema: Option<&Value>,
         protected: &ProtectedPaths,
         extra_bases: &[String],
         check_dirs: bool,
     ) -> bool {
-        match v {
-            Value::String(s) => candidate_hits(s, protected, extra_bases, check_dirs),
+        match value {
+            Value::String(text) => {
+                string_hits(text, key, schema, protected, extra_bases, check_dirs)
+            }
             Value::Array(values) => values
                 .iter()
-                .any(|v| scan(v, protected, extra_bases, check_dirs)),
-            Value::Object(map) => map.iter().any(|(k, v)| {
-                candidate_hits(k, protected, extra_bases, check_dirs)
-                    || scan(v, protected, extra_bases, check_dirs)
+                .any(|value| scan(value, key, schema, protected, extra_bases, check_dirs)),
+            Value::Object(map) => map.iter().any(|(key, value)| {
+                scan(value, Some(key), schema, protected, extra_bases, check_dirs)
             }),
             _ => false,
         }
@@ -86,6 +140,8 @@ pub fn self_protect_with_bases(
     }
     scan(
         arguments,
+        None,
+        schema,
         protected,
         extra_bases,
         tool_looks_destructive(tool),
@@ -101,38 +157,150 @@ fn tool_looks_destructive(tool: &str) -> bool {
     .any(|token| tool.contains(token))
 }
 
-fn candidate_hits(
-    value: &str,
+fn string_hits(
+    text: &str,
+    key: Option<&str>,
+    schema: Option<&Value>,
     protected: &ProtectedPaths,
     extra_bases: &[String],
     check_dirs: bool,
 ) -> bool {
-    decoded_candidates(value).into_iter().any(|candidate| {
-        if let Some(file_path) = normalize_file_uri(&candidate) {
-            return path_hits(&file_path, protected, check_dirs);
-        }
-        let expanded = expand_home(&candidate);
-        let path = PathBuf::from(&expanded);
-        if path.is_absolute() {
-            return path_hits(&expanded, protected, check_dirs);
-        }
-        // Relative path: try every plausible working directory, then fall
-        // back to a component-tail match (fail closed when the base is not
-        // knowable).
-        let bases = protected
-            .bases
-            .iter()
-            .chain(extra_bases.iter())
-            .map(PathBuf::from)
-            .collect::<Vec<_>>();
-        if bases
-            .iter()
-            .any(|base| path_hits(&base.join(&path).to_string_lossy(), protected, check_dirs))
-        {
-            return true;
-        }
-        relative_tail_hits(&expanded, protected, check_dirs)
-    })
+    let normalized = crate::dlp::normalize(text);
+    let selected = key.is_some_and(|key| is_path_key(key) || schema_marks_path(schema, key));
+    let path_shaped = looks_path_shaped(&normalized);
+    if !(selected || path_shaped) {
+        return false;
+    }
+    // URLs are not filesystem paths; only `file:` URIs are.
+    if is_non_file_uri(&normalized) {
+        return false;
+    }
+    match validate_path_argument(&normalized) {
+        Ok(path) => candidate_path_hits(&path, protected, extra_bases, check_dirs),
+        // A path-looking argument that cannot be normalized safely is
+        // rejected instead of being forwarded to the server.
+        Err(_) => true,
+    }
+}
+
+fn is_path_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    matches!(
+        key.as_str(),
+        "path"
+            | "paths"
+            | "file"
+            | "files"
+            | "filename"
+            | "filenames"
+            | "filepath"
+            | "file_path"
+            | "dir"
+            | "dirs"
+            | "directory"
+            | "directories"
+            | "folder"
+            | "folders"
+            | "cwd"
+            | "root"
+            | "roots"
+            | "source"
+            | "destination"
+            | "dest"
+            | "target"
+            | "location"
+            | "uri"
+    ) || ["_path", "_file", "_uri", "_dir", "_folder", "_root", "_cwd"]
+        .iter()
+        .any(|suffix| key.ends_with(suffix))
+}
+
+fn schema_marks_path(schema: Option<&Value>, key: &str) -> bool {
+    let Some(property) = schema
+        .and_then(|schema| schema.get("properties"))
+        .and_then(|properties| properties.get(key))
+    else {
+        return false;
+    };
+    let format = property
+        .get("format")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if matches!(format.as_str(), "uri" | "iri" | "path" | "file") {
+        return true;
+    }
+    property
+        .get("description")
+        .and_then(Value::as_str)
+        .is_some_and(|description| {
+            let description = description.to_ascii_lowercase();
+            description.contains("path")
+                || description.contains("uri")
+                || description.contains("filename")
+                || description.contains("file name")
+        })
+}
+
+fn looks_path_shaped(value: &str) -> bool {
+    if value.is_empty() || value.trim() != value || value.chars().any(char::is_control) {
+        return false;
+    }
+    if is_file_uri(value) {
+        return true;
+    }
+    if value.contains("://") {
+        return false;
+    }
+    value.starts_with('/')
+        || value.starts_with('~')
+        || value.starts_with("./")
+        || value.starts_with("../")
+        || value.contains('/')
+        || value.contains('\\')
+}
+
+fn is_non_file_uri(value: &str) -> bool {
+    if is_file_uri(value) {
+        return false;
+    }
+    let Some((scheme, rest)) = value.split_once(':') else {
+        return false;
+    };
+    !scheme.is_empty()
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        && rest.starts_with("//")
+}
+
+fn candidate_path_hits(
+    path: &str,
+    protected: &ProtectedPaths,
+    extra_bases: &[String],
+    check_dirs: bool,
+) -> bool {
+    let path = PathBuf::from(path);
+    if path.is_absolute() {
+        return path_hits(&path.to_string_lossy(), protected, check_dirs);
+    }
+    let bases = protected
+        .bases
+        .iter()
+        .chain(extra_bases.iter())
+        .filter(|base| !base.is_empty())
+        .map(PathBuf::from)
+        .collect::<Vec<_>>();
+    if bases
+        .iter()
+        .any(|base| path_hits(&base.join(&path).to_string_lossy(), protected, check_dirs))
+    {
+        return true;
+    }
+    // Ambiguous relative path (unknown base): only a multi-component tail is
+    // matched. A bare filename never identifies a protected file this way,
+    // which keeps ordinary strings/project files usable.
+    relative_tail_hits(&path.to_string_lossy(), protected, check_dirs)
 }
 
 fn path_hits(value: &str, protected: &ProtectedPaths, check_dirs: bool) -> bool {
@@ -141,6 +309,10 @@ fn path_hits(value: &str, protected: &ProtectedPaths, check_dirs: bool) -> bool 
             .files
             .iter()
             .any(|path| same_path(candidate, path))
+            || protected
+                .roots
+                .iter()
+                .any(|root| is_within(candidate, root))
         {
             return true;
         }
@@ -152,19 +324,57 @@ fn path_hits(value: &str, protected: &ProtectedPaths, check_dirs: bool) -> bool 
     })
 }
 
+fn is_within(candidate: &str, root: &str) -> bool {
+    let candidate = path_key(candidate);
+    let root = path_key(root);
+    candidate == root || candidate.starts_with(&format!("{root}/"))
+}
+
 fn relative_tail_hits(value: &str, protected: &ProtectedPaths, check_dirs: bool) -> bool {
     let Some(components) = relative_components(value) else {
         return false;
     };
+    // A single component is too ambiguous: it would block every
+    // "settings.json"/"policy.yaml" project file.
+    if components.len() < 2 {
+        return false;
+    }
     protected
         .files
         .iter()
         .any(|path| ends_with_components(path, &components))
+        || protected
+            .roots
+            .iter()
+            .any(|root| relative_starts_with_root(&components, root))
         || (check_dirs
             && protected
                 .dirs
                 .iter()
                 .any(|dir| ends_with_components(dir, &components)))
+}
+
+/// A relative path such as `.config/mcp-policyproxy/hw/secrets.json` starts
+/// with the tail of the application state root and is therefore inside it,
+/// even when the proxy cannot know the server's working directory.
+fn relative_starts_with_root(components: &[String], root: &str) -> bool {
+    let root_parts = normalize_path(root)
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let length = root_parts.len().min(2);
+    if length == 0 || components.len() < length {
+        return false;
+    }
+    let root_tail = &root_parts[root_parts.len() - length..];
+    root_tail.iter().zip(components).all(|(left, right)| {
+        if cfg!(windows) {
+            left.eq_ignore_ascii_case(right)
+        } else {
+            left == right
+        }
+    })
 }
 
 fn relative_components(value: &str) -> Option<Vec<String>> {
@@ -207,42 +417,103 @@ fn ends_with_components(path: &str, components: &[String]) -> bool {
     })
 }
 
-/// Normalize a `file:` URI to the local filesystem path it denotes:
-/// strip an empty/`localhost` host, drop query and fragment, percent-decode
-/// (including double encoding) and require an absolute path. Returns `None`
-/// for non-file values and malformed/relative file URIs.
+/// True for a `file:` URI regardless of scheme case.
+pub fn is_file_uri(value: &str) -> bool {
+    value
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
+}
+
+/// Normalize a `file:` URI to the local filesystem path it denotes. Returns
+/// `None` for non-file values and for any URI rejected by the strict path
+/// validator (controls, whitespace tricks, backslashes, encoded separators or
+/// dots, non-local hosts, query/fragment and non-round-tripping paths).
 pub fn normalize_file_uri(value: &str) -> Option<String> {
-    let rest = value
-        .strip_prefix("file://")
-        .or_else(|| value.strip_prefix("file:"))?;
-    let cut = rest.find(['?', '#']).unwrap_or(rest.len());
-    let rest = &rest[..cut];
-    let path = if rest.starts_with('/') {
-        rest.to_owned()
-    } else {
-        let (host, tail) = match rest.split_once('/') {
-            Some((host, tail)) => (host, format!("/{tail}")),
-            None => (rest, "/".to_owned()),
-        };
-        if !(host.is_empty() || host.eq_ignore_ascii_case("localhost")) {
-            return None;
-        }
-        tail
-    };
-    let mut decoded = path;
-    for _ in 0..3 {
-        let next = urlencoding::decode(&decoded)
-            .map(|value| value.into_owned())
-            .unwrap_or_else(|_| decoded.clone());
-        if next == decoded {
-            break;
-        }
-        decoded = next;
-    }
-    if !std::path::Path::new(&decoded).is_absolute() {
+    if !is_file_uri(value) {
         return None;
     }
-    Some(decoded)
+    validate_path_argument(value).ok()
+}
+
+/// The single strict path/URI validator shared by tools, `resources/read` and
+/// `arg_constraints`. It returns a normalized path string (still relative or
+/// absolute as given) or an error. Everything suspicious fails closed:
+/// ASCII/C1 controls (TAB, CR, NUL, ...), leading/trailing whitespace,
+/// backslashes, encoded separators/dots (single or double encoded),
+/// non-local `file:` hosts, query/fragment on file URIs, non-path URI schemes
+/// and any path that is changed by slash/dot normalization.
+pub fn validate_path_argument(value: &str) -> Result<String, String> {
+    let normalized = crate::dlp::normalize(value);
+    let value = normalized.as_str();
+    if value.is_empty() {
+        return Err("empty path".into());
+    }
+    if value.trim() != value {
+        return Err("path has leading or trailing whitespace".into());
+    }
+    if value.chars().any(|c| c.is_control() || c == '\u{7f}') || value.contains('\\') {
+        return Err("path contains control characters or backslash".into());
+    }
+    reject_encoded_separators(value)?;
+    if is_file_uri(value) {
+        if value.contains("/./")
+            || value.contains("/../")
+            || value.ends_with("/.")
+            || value.ends_with("/..")
+        {
+            return Err("file URI contains dot segments".into());
+        }
+        let url = url::Url::parse(value).map_err(|error| format!("invalid file URI: {error}"))?;
+        if url.scheme() != "file" {
+            return Err("not a file URI".into());
+        }
+        if url.query().is_some() || url.fragment().is_some() {
+            return Err("file URI has a query or fragment".into());
+        }
+        if let Some(host) = url.host_str()
+            && !host.is_empty()
+            && !host.eq_ignore_ascii_case("localhost")
+        {
+            return Err("file URI host is not local".into());
+        }
+        let path = url
+            .to_file_path()
+            .map_err(|_| "file URI is not a local absolute path".to_string())?;
+        return finish_path(path.to_string_lossy().into_owned());
+    }
+    if is_non_file_uri(value) {
+        return Err("unsupported URI scheme for a filesystem path".into());
+    }
+    finish_path(expand_home(value))
+}
+
+fn reject_encoded_separators(value: &str) -> Result<(), String> {
+    let lower = value.to_ascii_lowercase();
+    for encoded in ["%2e", "%2f", "%5c", "%00", "%25"] {
+        if lower.contains(encoded) {
+            return Err(format!("path contains encoded separator/dot {encoded}"));
+        }
+    }
+    Ok(())
+}
+
+fn finish_path(path: String) -> Result<String, String> {
+    if path.is_empty()
+        || path.trim() != path
+        || path.chars().any(|c| c.is_control() || c == '\u{7f}')
+        || path.contains('\\')
+    {
+        return Err("path contains control characters or whitespace".into());
+    }
+    if path.starts_with("//") || path.contains("//") {
+        return Err("path contains a double separator".into());
+    }
+    // Round-trip check: slash/dot cleanup must be a no-op. Anything that the
+    // server could interpret differently (`/./`, `//`) is rejected.
+    if normalize_path(&path) != path {
+        return Err("path does not round-trip through normalization".into());
+    }
+    Ok(path)
 }
 
 /// Working-directory/root candidates for an upstream server: its configured
@@ -387,13 +658,31 @@ fn push_unique(values: &mut Vec<String>, value: &str) {
 pub struct ProtectedPaths {
     pub files: Vec<String>,
     pub dirs: Vec<String>,
+    /// Directories whose entire subtree is protected (application state root).
+    pub roots: Vec<String>,
     /// Directories relative call arguments may be resolved against.
     pub bases: Vec<String>,
 }
 
 impl ProtectedPaths {
     pub fn is_empty(&self) -> bool {
-        self.files.is_empty() && self.dirs.is_empty()
+        self.files.is_empty() && self.dirs.is_empty() && self.roots.is_empty()
+    }
+
+    /// Protect an entire application-managed subtree.
+    pub fn protect_root(&mut self, root: &std::path::Path) {
+        let absolute = if root.is_absolute() {
+            root.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(root))
+                .unwrap_or_else(|_| root.to_path_buf())
+        };
+        let canonical = std::fs::canonicalize(&absolute).unwrap_or(absolute);
+        let canonical = lexical_normalize(&canonical);
+        let text = normalize_path(&canonical.to_string_lossy());
+        push_unique(&mut self.roots, &text);
+        push_unique(&mut self.dirs, &text);
     }
 }
 
@@ -435,7 +724,7 @@ pub fn canonical_protected_paths(paths: &[String]) -> ProtectedPaths {
             current = dir.parent().map(std::path::Path::to_path_buf);
         }
     }
-    protected.bases = protected.dirs.clone();
+    protected.bases = Vec::new();
     if let Some(home) = std::env::var_os("HOME") {
         push_unique(
             &mut protected.bases,
@@ -448,6 +737,9 @@ pub fn canonical_protected_paths(paths: &[String]) -> ProtectedPaths {
             &normalize_path(&current.to_string_lossy()),
         );
     }
+    protected.bases.sort();
+    protected.bases.dedup();
+    protected.bases.retain(|base| !base.is_empty());
     protected
 }
 
@@ -483,6 +775,86 @@ pub fn default_client_protected_paths() -> Vec<String> {
         protected.push(format!("{}.bak", path.to_string_lossy()));
     }
     protected
+}
+
+/// Application-managed state root (`$XDG_CONFIG_HOME/mcp-policyproxy`,
+/// `%APPDATA%/mcp-policyproxy`, or the test override
+/// `MCP_POLICYPROXY_STATE_DIR`).
+pub fn default_state_root() -> Option<std::path::PathBuf> {
+    if let Some(dir) = std::env::var_os("MCP_POLICYPROXY_STATE_DIR")
+        && !dir.is_empty()
+    {
+        return Some(std::path::PathBuf::from(dir));
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(appdata) = std::env::var_os("APPDATA")
+        && !appdata.is_empty()
+    {
+        return Some(std::path::PathBuf::from(appdata).join("mcp-policyproxy"));
+    }
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|value| !value.is_empty())
+                .map(|home| std::path::PathBuf::from(home).join(".config"))
+        })?;
+    Some(base.join("mcp-policyproxy"))
+}
+
+pub fn default_registry_path() -> Option<std::path::PathBuf> {
+    default_state_root().map(|root| root.join("registry.json"))
+}
+
+/// Paths registered by `wrap`: every proxy loads this list, independent of
+/// its own policy directory or cwd.
+pub fn read_registry_paths(registry: &std::path::Path) -> Vec<String> {
+    let Ok(bytes) = std::fs::read(registry) else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+        return Vec::new();
+    };
+    value
+        .get("paths")
+        .and_then(Value::as_array)
+        .map(|paths| {
+            paths
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn register_paths(registry: &std::path::Path, entries: &[String]) -> Result<(), String> {
+    let mut paths = read_registry_paths(registry);
+    for entry in entries {
+        if !entry.is_empty() && !paths.iter().any(|existing| existing == entry) {
+            paths.push(entry.clone());
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    let value = serde_json::json!({"version":1,"paths":paths});
+    if let Some(parent) = registry.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let tmp = registry.with_extension("json.tmp");
+    std::fs::write(
+        &tmp,
+        serde_json::to_vec_pretty(&value).map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+            .map_err(|error| error.to_string())?;
+    }
+    std::fs::rename(&tmp, registry).map_err(|error| error.to_string())
 }
 
 /// Directories whose managed state belongs to this installation: the policy
@@ -572,6 +944,9 @@ pub fn managed_peer_paths(directory: &std::path::Path) -> Vec<String> {
 /// equivalent resource channel, and every `arg_constraints` deny regex is
 /// matched against the normalized path.
 pub fn resource_path_allowed(server: &ServerConfig, path: &str) -> bool {
+    let Ok(path) = validate_path_argument(path) else {
+        return false;
+    };
     const READ_TOOLS: [&str; 7] = [
         "read",
         "read_file",
@@ -591,7 +966,7 @@ pub fn resource_path_allowed(server: &ServerConfig, path: &str) -> bool {
         let Ok(regex) = regex::Regex::new(&constraint.deny_regex) else {
             return false;
         };
-        if decoded_candidates(path)
+        if decoded_candidates(&path)
             .iter()
             .any(|candidate| regex.is_match(candidate))
         {
@@ -902,6 +1277,201 @@ mod tests {
         assert!(directories.iter().any(|dir| dir == &cc2), "{directories:?}");
         let paths = managed_peer_paths(&cc2);
         assert!(paths.iter().any(|path| path.ends_with("cc2/policy.yaml")));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn strict_path_validator_rejects_every_bypass_variant() {
+        let root = fixture("strict");
+        let policy = root.join("policy.yaml");
+        std::fs::write(&policy, b"version: 1").unwrap();
+        let protected = canonical_protected_paths(&[policy.to_string_lossy().into_owned()]);
+        let path = policy.to_string_lossy().into_owned();
+        let tab = path.replace("policy.yaml", "pol\tlicy.yaml");
+        let cr = path.replace("policy.yaml", "pol\rlicy.yaml");
+        let backslash = path.replace('/', "\\");
+        let dotdot_backslash = format!("{}/x\\..\\policy.yaml", root.display());
+        let variants = vec![
+            format!("{path}\t"),
+            format!("\t{path}"),
+            format!("{path}\r"),
+            format!("{path} "),
+            format!(" {path}"),
+            format!("{path}\0"),
+            tab,
+            cr,
+            backslash,
+            dotdot_backslash,
+            format!("file://{path}?x=1"),
+            format!("file://{path}#frag"),
+            format!("file://localhost{path}?x"),
+            format!("file://{path}%2e"),
+            format!("file://{}", path.replace('/', "%2f")),
+            format!("file://{}", path.replace('.', "%2e")),
+            format!("file://{}", path.replace('.', "%252e")),
+            format!("file://{path}%00"),
+            "file://evil.example/tmp/policy.yaml".to_string(),
+            "file:///tmp/a/./policy.yaml".to_string(),
+            "file:///tmp//policy.yaml".to_string(),
+        ];
+        for value in &variants {
+            assert!(
+                validate_path_argument(value).is_err(),
+                "validator accepted bypass: {value:?}"
+            );
+            assert!(
+                self_protect(&json!({"uri": value}), &protected, "read_resource"),
+                "self-protect accepted bypass: {value:?}"
+            );
+        }
+        // Every ASCII control/NUL/space appended to a protected path fails.
+        for code in 0u8..=0x20 {
+            let value = format!("{path}{}", code as char);
+            assert!(
+                validate_path_argument(&value).is_err(),
+                "control {code:#x} accepted"
+            );
+        }
+        // Safe forms still normalize and protect.
+        assert!(validate_path_argument(&path).is_ok());
+        assert!(!is_file_uri("ééé"));
+        for value in [
+            format!("file://{path}"),
+            format!("file://localhost{path}"),
+            format!("file:{path}"),
+        ] {
+            assert!(validate_path_argument(&value).is_ok(), "{value:?}");
+            assert!(self_protect(
+                &json!({"uri": value}),
+                &protected,
+                "read_resource"
+            ));
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn ordinary_text_and_bare_filenames_are_not_paths() {
+        let root = fixture("ordinary");
+        let policy = root.join("policy.yaml");
+        std::fs::write(&policy, b"version: 1").unwrap();
+        let protected = canonical_protected_paths(&[policy.to_string_lossy().into_owned()]);
+        for text in [
+            "settings.json",
+            "policy.yaml",
+            "mcp.json",
+            "audit.jsonl",
+            "secrets.json",
+        ] {
+            assert!(
+                !self_protect(&json!({"message": text}), &protected, "echo"),
+                "ordinary text blocked: {text}"
+            );
+            assert!(!self_protect(
+                &json!({"name": text}),
+                &protected,
+                "delete_entity"
+            ));
+        }
+        assert!(!self_protect(
+            &json!({"name": ".config"}),
+            &protected,
+            "delete_entity"
+        ));
+        assert!(!self_protect(
+            &json!({"message": "hello "}),
+            &protected,
+            "echo"
+        ));
+        assert!(!self_protect(
+            &json!({"message": "bad\r"}),
+            &protected,
+            "echo"
+        ));
+        // A schema hint or a path-shaped value still gets checked.
+        let schema =
+            json!({"type":"object","properties":{"payload":{"type":"string","format":"uri"}}});
+        assert!(self_protect_with_bases_and_schema(
+            &json!({"payload": policy.to_string_lossy()}),
+            &protected,
+            "custom",
+            &[],
+            Some(&schema)
+        ));
+        assert!(self_protect(
+            &json!({"message": policy.to_string_lossy()}),
+            &protected,
+            "echo"
+        ));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn path_constraints_reject_invalid_paths_and_allow_normal_ones() {
+        let server = ServerConfig {
+            arg_constraints: vec![crate::config::ArgConstraint {
+                tool: "read_text_file".into(),
+                pointer: "/path".into(),
+                deny_regex: r"(?i)\.env$".into(),
+            }],
+            ..ServerConfig::default()
+        };
+        assert!(!constraints_allow(
+            &server,
+            "read_text_file",
+            &json!({"path": "/tmp/data/.env\t"})
+        ));
+        assert!(!constraints_allow(
+            &server,
+            "read_text_file",
+            &json!({"path": "/tmp/data/.env"})
+        ));
+        assert!(constraints_allow(
+            &server,
+            "read_text_file",
+            &json!({"path": "/tmp/data/report.txt"})
+        ));
+    }
+
+    #[test]
+    fn registry_and_state_root_protect_managed_state() {
+        let root = fixture("registry");
+        let state = root.join("state");
+        let registry = state.join("registry.json");
+        let other = root.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let other_env = other.join("policy-other.env.json");
+        std::fs::write(&other_env, b"{}").unwrap();
+        register_paths(&registry, &[other_env.to_string_lossy().into_owned()]).unwrap();
+        let registered = read_registry_paths(&registry);
+        assert!(
+            registered
+                .iter()
+                .any(|path| path.ends_with("other/policy-other.env.json"))
+        );
+        let protected = canonical_protected_paths(&registered);
+        assert!(self_protect(
+            &json!({"path": other_env}),
+            &protected,
+            "read_file"
+        ));
+
+        let mut rooted = ProtectedPaths::default();
+        let dedicated = root.join(".config/mcp-policyproxy");
+        std::fs::create_dir_all(&dedicated).unwrap();
+        rooted.protect_root(&dedicated);
+        let hidden = dedicated.join("hw/secrets.json");
+        assert!(self_protect(&json!({"path": hidden}), &rooted, "read_file"));
+        assert!(self_protect(
+            &json!({"path": ".config/mcp-policyproxy/hw/secrets.json"}),
+            &rooted,
+            "read_file"
+        ));
+        assert!(!self_protect(
+            &json!({"path": other.join("notes.txt")}),
+            &rooted,
+            "read_file"
+        ));
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

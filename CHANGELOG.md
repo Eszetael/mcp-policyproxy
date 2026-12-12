@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Added one strict path/URI validator shared by tool arguments,
+  `resources/read` and path-shaped `arg_constraints`: ASCII/C1 controls
+  (TAB/CR/NUL), leading/trailing whitespace, backslashes, encoded separators or
+  dots (including double encoding), non-local `file:` hosts, query/fragment and
+  non-round-tripping paths fail closed before canonical matching.
+- Embedded `${VAR}` / `${env:VAR}` / `${VAR:-default}` references in command
+  arguments expand again; unknown/malformed values and `$${...}` escapes stay
+  literal so empty and shell-script arguments keep working.
+- `wrap` maintains a per-user registry of every managed policy, env file,
+  lockfile and backup. Every proxy loads it and protects the application state
+  root, so clients wrapped from different directories or from a Git repository
+  cannot read or rewrite each other's state.
+- Self-protect only checks path arguments/path-shaped values (path-like keys,
+  schema hints, absolute/`~`/`file:`/separator values), matches canonical full
+  paths and multi-component relative tails, and no longer blocks ordinary text
+  such as `"settings.json"` or `"policy.yaml"`.
 - Self-protect resolves relative arguments against the upstream server's
   `cwd`, its absolute command roots, `$HOME`, the protected tree and a
   fail-closed path-tail match, not only the proxy cwd.

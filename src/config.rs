@@ -21,6 +21,9 @@ pub struct Config {
     /// Metadata written by `wrap` so a later `wrap` can tell whether an
     /// existing generated policy belongs to the same client config.
     pub wrap: Option<WrapMetadata>,
+    /// Optional override for the wrap-managed state registry (defaults to the
+    /// per-user config root).
+    pub state_registry: Option<PathBuf>,
     pub servers: BTreeMap<String, ServerConfig>,
 }
 
@@ -152,6 +155,7 @@ impl Default for Config {
             taint: TaintConfig::default(),
             protected_paths: Vec::new(),
             wrap: None,
+            state_registry: None,
             servers: BTreeMap::new(),
         }
     }
