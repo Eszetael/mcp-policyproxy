@@ -391,14 +391,16 @@ impl UpstreamManager {
             None => HashMap::new(),
         };
         // `${VAR}`/`${VAR:-default}` must keep working after `wrap` moved a
-        // literal value into the generated env file, and in command args too.
-        let program = resolve_env(program, &file_vars)?;
+        // literal value into the generated env file. Only whole-argument
+        // references are expanded so shell scripts/templates keep their own
+        // `${...}` syntax.
+        let program = resolve_arg(program, &file_vars);
         let mut command = tokio::process::Command::new(&program);
         command
             .args(
                 args.iter()
-                    .map(|arg| resolve_env(arg, &file_vars))
-                    .collect::<Result<Vec<_>, _>>()?,
+                    .map(|arg| resolve_arg(arg, &file_vars))
+                    .collect::<Vec<_>>(),
             )
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -832,54 +834,108 @@ fn is_http_client_error(error: &str) -> bool {
     error.starts_with("upstream HTTP 4")
 }
 
-/// Expand `${NAME}`, `${NAME:-default}` and `${NAME-default}` recursively.
-/// Lookup order is the server's env file first, then the proxy environment.
-/// Cycles and runaway expansion fail closed.
+/// Expand `${NAME}`, `${env:NAME}`, `${NAME:-default}` and `${NAME-default}`
+/// in an env value or HTTP header. Unknown/malformed references and escaped
+/// `$${...}` are left literal (Claude Code/Cursor semantics); empty values
+/// remain empty. Expansion is recursive and never fails startup.
 fn resolve_env(value: &str, file_vars: &HashMap<String, String>) -> Result<String, String> {
-    resolve_env_depth(value, file_vars, 0)
+    Ok(expand_env(value, file_vars, 0))
 }
 
-fn resolve_env_depth(
-    value: &str,
+/// Command arguments are expanded only when the entire argument is one
+/// `${...}`/`$${...}` reference. Embedded `${...}` belongs to the upstream
+/// program (a shell script, a template, ...) and must reach it untouched.
+fn resolve_arg(arg: &str, file_vars: &HashMap<String, String>) -> String {
+    if arg.starts_with("${") && arg.ends_with('}') {
+        let inner = &arg[2..arg.len() - 1];
+        if !inner.contains('{') && !inner.contains('}') {
+            return expand_env(arg, file_vars, 0);
+        }
+    }
+    if arg.starts_with("$${") && arg.ends_with('}') {
+        return expand_env(arg, file_vars, 0);
+    }
+    arg.to_owned()
+}
+
+fn expand_env(value: &str, file_vars: &HashMap<String, String>, depth: usize) -> String {
+    if depth > 8 {
+        return value.to_owned();
+    }
+    let mut output = String::new();
+    let mut index = 0usize;
+    while index < value.len() {
+        let rest = &value[index..];
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        if ch != '$' {
+            output.push(ch);
+            index += ch.len_utf8();
+            continue;
+        }
+        if rest.starts_with("$${") {
+            // Escape: `$${HOME}` becomes the literal `${HOME}`.
+            output.push_str("${");
+            index += 3;
+            continue;
+        }
+        if rest.starts_with("$$") {
+            // Preserve a literal double dollar that is not an escape.
+            output.push_str("$$");
+            index += 2;
+            continue;
+        }
+        if !rest.starts_with("${") {
+            output.push('$');
+            index += 1;
+            continue;
+        }
+        let Some(close) = rest[2..].find('}') else {
+            // Unterminated reference: keep the remainder literal.
+            output.push_str(rest);
+            break;
+        };
+        let end = index + 2 + close;
+        let expression = &value[index + 2..end];
+        output.push_str(&expand_expression(expression, file_vars, depth));
+        index = end + 1;
+    }
+    output
+}
+
+fn expand_expression(
+    expression: &str,
     file_vars: &HashMap<String, String>,
     depth: usize,
-) -> Result<String, String> {
-    if depth > 8 {
-        return Err("environment variable expansion nested too deeply".into());
-    }
-    let mut resolved = String::new();
-    let mut rest = value;
-    while let Some(start) = rest.find("${") {
-        resolved.push_str(&rest[..start]);
-        let suffix = &rest[start + 2..];
-        let end = suffix
-            .find('}')
-            .ok_or("unterminated environment variable reference")?;
-        let expression = &suffix[..end];
-        let (name, default) = if let Some((name, default)) = expression.split_once(":-") {
-            (name, Some(default))
-        } else if let Some((name, default)) = expression.split_once('-') {
-            (name, Some(default))
-        } else {
-            (expression, None)
-        };
-        let name = name.trim();
-        let found = file_vars
+) -> String {
+    let (name, default) = if let Some((name, default)) = expression.split_once(":-") {
+        (name, Some(default))
+    } else if let Some((name, default)) = expression.split_once('-') {
+        (name, Some(default))
+    } else {
+        (expression, None)
+    };
+    let name = name.trim();
+    let found = if let Some(env_name) = name.strip_prefix("env:") {
+        std::env::var(env_name).ok()
+    } else {
+        file_vars
             .get(name)
             .cloned()
-            .or_else(|| std::env::var(name).ok());
-        let replacement = match found {
-            Some(found) if !found.is_empty() => resolve_env_depth(&found, file_vars, depth + 1)?,
-            _ => match default {
-                Some(default) => resolve_env_depth(default, file_vars, depth + 1)?,
-                None => return Err(format!("unresolved environment variable {name}")),
-            },
-        };
-        resolved.push_str(&replacement);
-        rest = &suffix[end + 1..];
+            .or_else(|| std::env::var(name).ok())
+    };
+    match found {
+        Some(found) if !found.is_empty() => expand_env(&found, file_vars, depth + 1),
+        Some(_) => match default {
+            Some(default) => expand_env(default, file_vars, depth + 1),
+            None => String::new(),
+        },
+        None => match default {
+            Some(default) => expand_env(default, file_vars, depth + 1),
+            None => format!("${{{expression}}}"),
+        },
     }
-    resolved.push_str(rest);
-    Ok(resolved)
 }
 
 fn expand_home(path: &std::path::Path) -> std::path::PathBuf {
@@ -920,11 +976,35 @@ mod tests {
             "fallback"
         );
         assert_eq!(resolve_env("plain", &vars).unwrap(), "plain");
-        assert!(resolve_env("${MISSING}", &vars).is_err());
+        // Unknown values stay literal instead of failing startup.
+        assert_eq!(resolve_env("${MISSING}", &vars).unwrap(), "${MISSING}");
         vars.insert("EMPTY".to_string(), String::new());
+        assert_eq!(resolve_env("${EMPTY}", &vars).unwrap(), "");
         assert_eq!(
             resolve_env("${EMPTY:-fallback}", &vars).unwrap(),
             "fallback"
         );
+        // Malformed literals from client configs survive untouched.
+        assert_eq!(resolve_env("pa${ss", &vars).unwrap(), "pa${ss");
+        assert_eq!(resolve_env("Pa${w0rd}!", &vars).unwrap(), "Pa${w0rd}!");
+        // Cursor-style `${env:NAME}` and `$${...}` escaping.
+        assert_eq!(
+            resolve_env("${env:MISSING_ENV_VALUE:-fallback}", &vars).unwrap(),
+            "fallback"
+        );
+        assert_eq!(resolve_env("$${HOME}", &vars).unwrap(), "${HOME}");
+        assert_eq!(resolve_env("cost $$5", &vars).unwrap(), "cost $$5");
+    }
+
+    #[test]
+    fn only_whole_argument_references_are_expanded() {
+        let mut vars = HashMap::new();
+        vars.insert("FILE_VAR".to_string(), "file-value".to_string());
+        assert_eq!(resolve_arg("${FILE_VAR}", &vars), "file-value");
+        assert_eq!(resolve_arg("${MISSING_ARG:-fallback}", &vars), "fallback");
+        assert_eq!(resolve_arg("plain", &vars), "plain");
+        // Shell/template syntax embedded in an argument must reach the child.
+        assert_eq!(resolve_arg("X=1; echo ${X}", &vars), "X=1; echo ${X}");
+        assert_eq!(resolve_arg("$${FILE_VAR}", &vars), "${FILE_VAR}");
     }
 }

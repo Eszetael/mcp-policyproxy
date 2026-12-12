@@ -130,7 +130,7 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
             } else {
                 let client = wrap::client_label(&file, cursor, claude_code, claude_desktop);
                 let policy = policy.unwrap_or_else(|| wrap::default_policy_path(&client));
-                let env_file = env_file.unwrap_or_else(|| wrap::default_env_path(&client));
+                let env_file = env_file.unwrap_or_else(|| wrap::default_env_path(&client, &file));
                 let result = wrap::wrap_with_options(&file, &policy, &env_file, force, &client)?;
                 eprintln!(
                     "wrote policy to {}; secrets to {}",

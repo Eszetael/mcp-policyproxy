@@ -76,6 +76,9 @@ impl Proxy {
                 .map(|path| path.to_string_lossy().into_owned()),
         );
         raw_protected.extend(policy::default_client_protected_paths());
+        for directory in policy::managed_state_directories(&base) {
+            raw_protected.extend(policy::managed_peer_paths(&directory));
+        }
         Self {
             config: Arc::new(config),
             lockfile: Arc::new(lockfile),
@@ -357,6 +360,10 @@ impl Proxy {
             .await
         {
             Ok(items) => items,
+            Err(error) if error.contains("-32601") || error.contains("Method not found") => {
+                // Server does not implement this optional surface.
+                return None;
+            }
             Err(error) => {
                 tracing::warn!(server, method, error = %error, "metadata list failed closed");
                 return None;
@@ -481,7 +488,16 @@ impl Proxy {
         let final_params = outbound.value;
         // Check exactly the bytes that will be forwarded, after any DLP
         // normalization/redaction (prevents check-then-transform bypasses).
-        if policy::self_protect(&final_params, &self.protected, tool) {
+        // Relative paths are resolved against the upstream server's cwd/roots
+        // as well as the proxy's, so a different working directory cannot
+        // bypass the tripwire.
+        let server_bases = self
+            .config
+            .servers
+            .get(server)
+            .map(policy::server_path_bases)
+            .unwrap_or_default();
+        if policy::self_protect_with_bases(&final_params, &self.protected, tool, &server_bases) {
             self.audit_denied(
                 "call",
                 Some(server),
@@ -568,6 +584,29 @@ impl Proxy {
             };
             if !found {
                 continue;
+            }
+            // File-backed resources are another path into the filesystem:
+            // apply the same path policy as tools (deny_tools that deny read
+            // tools plus every arg_constraint) after URI normalization.
+            if method == "resources/read" && name.starts_with("file:") {
+                let Some(path) = policy::normalize_file_uri(name) else {
+                    self.audit_denied(
+                        "read",
+                        Some(server),
+                        Some(method),
+                        "invalid file resource URI",
+                    );
+                    return protocol::error_response(id, -32001, "invalid file resource URI");
+                };
+                if !policy::resource_path_allowed(config, &path) {
+                    self.audit_denied(
+                        "read",
+                        Some(server),
+                        Some(method),
+                        "resource denied by policy",
+                    );
+                    return protocol::error_response(id, -32001, "resource denied by policy");
+                }
             }
             // prompts/get arguments and resources/read URIs are egress
             // channels too: run the same pre-call guard as tools/call.

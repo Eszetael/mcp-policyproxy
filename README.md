@@ -82,9 +82,10 @@ mcp-policyproxy unwrap --claude-code
 
 - defaults to **per-client** files (`policy-cursor.yaml`,
   `policy-claude-code.yaml`, `policy-claude-desktop.yaml`,
-  `policy-file-<hash>.yaml`, plus matching `.env.json` files) so wrapping a
-  second client in the same directory never overwrites the first; an explicit
-  `--file` gets a short hash so two configs in one directory do not collide;
+  `policy-file-<hash>.yaml`, plus matching
+  `policy-<client>-<hash>.env.json` files) so wrapping a second client in the
+  same directory never overwrites the first; an explicit `--file` gets a short
+  hash so two configs in one directory do not collide;
 - refuses to overwrite an existing policy/env file generated for a different
   client config (or a hand-written policy); `--force` is the explicit escape
   hatch;
@@ -96,8 +97,11 @@ mcp-policyproxy unwrap --claude-code
 - writes secrets to a separate `0600` JSON env file and references them as
   `${ENV_VAR}` from the generated policy; if the requested env file is inside a
   Git repository it is moved to the platform config directory when possible.
-  `${VAR}` and `${VAR:-default}` references in `env`, HTTP headers and `cmd`
-  arguments survive wrapping and are expanded recursively at spawn time;
+  `${VAR}`, `${env:VAR}` and `${VAR:-default}` references in env, HTTP headers
+  and whole `cmd` arguments are expanded recursively at spawn time; embedded
+  `${...}` in a shell script or template is left untouched, `$${...}` escapes
+  expansion, and empty/unknown/malformed client values are passed through
+  instead of failing startup;
 - gives every generated policy its own `mcp-lock-<hash>.json` (per client and
   per project) so lockfiles never collide;
 - protects the wrapped client config and its `.bak` backup through the
@@ -244,7 +248,11 @@ What the policy enforces:
 the upstream `cmd` array. All four list methods follow `nextCursor` and the
 merged catalog is pinned/verified, so page 2+ tools cannot appear unverified.
 A `resources/read` URI that matches a pinned `uriTemplate` is served through
-the normal policy/DLP/taint path. Unpinned, added or changed surfaces are
+the normal policy/DLP/taint path. File-backed (`file:`) URIs are normalized
+(empty/`localhost` host stripped, percent-decoded, query/fragment removed) and
+the result is checked against self-protect plus the path side of the server
+policy: `deny_tools` patterns that deny the equivalent read tools and every
+`arg_constraints` deny regex apply to file resources too. Unpinned, added or changed surfaces are
 quarantined. Upstream
 `notifications/tools|prompts|resources/list_changed` triggers a re-fetch and
 re-verification; the rebuilt search index and every call path (`tools/list`,
@@ -266,17 +274,21 @@ mode `block` denies the call; `redact` replaces matches. Inbound mode
 
 Calls whose decoded arguments reference the proxy's own policy, lockfile, env
 file, `audit.jsonl`, a wrapped client config, or its `.bak` backup are
-rejected. File matching is exact after `~`, relative, `..` and symlink
-normalization, so unrelated siblings such as `other/policy.yaml` stay
-readable. The containing directory and its parent chain are also protected
+rejected. File matching is exact after `~`, relative, `..`, `file://` and
+symlink normalization, so unrelated siblings such as `other/policy.yaml` stay
+readable. Relative paths are resolved against the proxy cwd, the upstream
+server's `cwd` and absolute command roots, `$HOME` and the protected tree; a
+relative tail that matches a protected path is denied when the base is
+unknowable. The containing directory and its parent chain are also protected
 against destructive tools (`move_file`, `rename`, `delete`, ...), so moving or
 renaming a directory cannot carry the policy away; listing or reading a
 directory is still allowed. Known client configs (`~/.claude.json`,
 `~/.claude/settings.json`, `~/.cursor/mcp.json`, Claude Desktop) are protected
-even for hand-written policies, and additional paths can be listed in
-`protected_paths`. Matching also covers NFKC/zero-width variants, URL-encoded
-and base64-decoded candidates. A source checkout that merely has the project
-name is not treated as a special directory.
+even for hand-written policies, and extra paths can be listed in
+`protected_paths`. Every `wrap`-managed policy, env file and lockfile in the
+shared config directory is protected too, so one client's proxy cannot read or
+rewrite another client's state. Matching also covers NFKC/zero-width variants,
+URL-encoded and base64-decoded candidates.
 
 ### Lazy loading
 
@@ -348,6 +360,9 @@ high-confidence credentials. It is **not a sandbox**:
 - Directory move/rename/delete protection relies on destructive tool names
   (`move`, `rename`, `delete`, `remove`, `unlink`, `trash`); a malicious server
   can hide such an operation behind an innocuous tool name.
+- Relative protected-path matching is fail-closed: an ambiguous bare filename
+  (`secrets.json`) is denied even when the server would resolve it elsewhere,
+  and file-resource `deny_tools` mapping recognizes common read-tool names.
 - Upstream servers run with your user privileges. The proxy scrubs the child
   environment and isolates Unix process groups, but it does not use containers,
   seccomp or a separate UID.

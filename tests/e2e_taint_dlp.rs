@@ -41,7 +41,7 @@ while IFS= read -r line; do
       printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"resources\":[{\"uri\":\"file://x\",\"name\":\"x\"}]}}"
       ;;
     *'"method":"resources/templates/list"'*)
-      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"resourceTemplates\":[{\"uriTemplate\":\"demo://resource/{id}\",\"name\":\"demo\"}]}}"
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"resourceTemplates\":[{\"uriTemplate\":\"demo://resource/{id}\",\"name\":\"demo\"},{\"uriTemplate\":\"file://{+path}\",\"name\":\"file\"}]}}"
       ;;
     *'"method":"tools/call"'*)
       printf '%s\n' "$line" >> "$LOG"
@@ -117,7 +117,10 @@ fn lockfile_for(server: &str) -> Lockfile {
     lock.pin_surface(
         server,
         "resources/templates/list",
-        &json!({"resourceTemplates":[{"uriTemplate":"demo://resource/{id}","name":"demo"}]}),
+        &json!({"resourceTemplates":[
+            {"uriTemplate":"demo://resource/{id}","name":"demo"},
+            {"uriTemplate":"file://{+path}","name":"file"}
+        ]}),
     )
     .unwrap();
     lock
@@ -633,6 +636,114 @@ async fn upstream_jsonrpc_errors_preserve_code_and_audit_as_error() {
 }
 
 #[tokio::test]
+async fn relative_paths_resolve_against_the_upstream_working_directory() {
+    let server_root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(server_root.path().join(".cursor")).unwrap();
+    let protected_file = server_root.path().join(".cursor/mcp.json.bak");
+    std::fs::write(&protected_file, b"{\"secret\":true}").unwrap();
+    let env_file = server_root.path().join("policy-cursor.env.json");
+    std::fs::write(&env_file, b"{}").unwrap();
+    let cwd = server_root.path().to_path_buf();
+    let protected_paths = vec![protected_file.clone(), env_file.clone()];
+    let harness = harness(move |config| {
+        let server = config.servers.get_mut("mock").unwrap();
+        server.cwd = Some(cwd);
+        config.protected_paths = protected_paths;
+    });
+    for relative in [".cursor/mcp.json.bak", "policy-cursor.env.json"] {
+        let response = call(&harness.proxy, "read_file", json!({"path": relative})).await;
+        assert_eq!(
+            response["error"]["code"], -32001,
+            "{relative}: {response:?}"
+        );
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("self-protect"),
+            "{relative}: {response:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn file_resource_uris_cannot_bypass_path_policy() {
+    let base_harness = harness(|_| {});
+    let protected = base_harness
+        .proxy
+        .protected
+        .files
+        .iter()
+        .find(|path| path.ends_with("policy.yaml"))
+        .expect("protected policy")
+        .clone();
+    let encoded = protected.replacen("policy.yaml", "%70olicy.yaml", 1);
+    let base = format!("file://{protected}");
+    let uris = [
+        base.clone(),
+        format!("file://localhost{protected}"),
+        format!("{base}?x=1"),
+        format!("{base}#fragment"),
+        format!("file://localhost{encoded}"),
+        format!("file://{encoded}?a=b#c"),
+    ];
+    for uri in uris {
+        let response = base_harness
+            .proxy
+            .handle(json!({
+                "jsonrpc":"2.0","id":31,"method":"resources/read",
+                "params":{"uri":uri}
+            }))
+            .await;
+        assert_eq!(response[0]["error"]["code"], -32001, "{uri}: {response:?}");
+        assert!(
+            response[0]["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("self-protect"),
+            "{uri}: {response:?}"
+        );
+    }
+
+    // deny_tools that deny the equivalent read tools deny file resources.
+    let denied = harness(|config| {
+        config.servers.get_mut("mock").unwrap().deny_tools = vec!["read_*".into()];
+    });
+    let response = denied
+        .proxy
+        .handle(json!({
+            "jsonrpc":"2.0","id":32,"method":"resources/read",
+            "params":{"uri":"file:///home/user/data/.env"}
+        }))
+        .await;
+    assert_eq!(response[0]["error"]["code"], -32001, "{response:?}");
+    assert!(
+        response[0]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("resource denied by policy"),
+        "{response:?}"
+    );
+
+    // Path arg_constraints apply to the normalized resource path too.
+    let constrained = harness(|config| {
+        config.servers.get_mut("mock").unwrap().arg_constraints = vec![ArgConstraint {
+            tool: "read_text_file".into(),
+            pointer: "/path".into(),
+            deny_regex: r"(?i)\.env$".into(),
+        }];
+    });
+    let response = constrained
+        .proxy
+        .handle(json!({
+            "jsonrpc":"2.0","id":33,"method":"resources/read",
+            "params":{"uri":"file:///home/user/data/.env"}
+        }))
+        .await;
+    assert_eq!(response[0]["error"]["code"], -32001, "{response:?}");
+}
+
+#[tokio::test]
 async fn self_protect_does_not_block_the_project_directory() {
     let secrets_dir =
         std::env::temp_dir().join(format!("mcp-policyproxy-protect-{}", std::process::id()));
@@ -790,7 +901,7 @@ async fn read_surface_confirm_requires_explicit_approval() {
         let response = proxy
             .handle(json!({
                 "jsonrpc":"2.0","id":2,"method":"resources/read",
-                "params":{"uri":"file://x"}
+                "params":{"uri":"demo://resource/1"}
             }))
             .await;
         responder.await.unwrap();

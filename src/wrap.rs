@@ -37,13 +37,6 @@ pub fn wrap_with_options(
     let client_source = client_path.to_string_lossy().into_owned();
     let policy_path = absolute_path(policy_path)?;
     let (env_path, env_warning) = resolve_env_path(absolute_path(env_path)?);
-    ensure_not_foreign(&policy_path, &client_source, force)?;
-    if env_path.exists() && !force && !policy_path.exists() {
-        return Err(format!(
-            "refusing to overwrite existing env file {}; pass --force or choose a different --env-file",
-            env_path.display()
-        ));
-    }
     let bytes = fs::read(&client_path).map_err(|e| e.to_string())?;
     let mut document: Value =
         serde_json::from_slice(&bytes).map_err(|e| format!("config must be JSON: {e}"))?;
@@ -58,6 +51,31 @@ pub fn wrap_with_options(
     let server_maps = server_map_locations(&document);
     if server_maps.is_empty() {
         return Err("no supported mcpServers object found".into());
+    }
+    // The base policy file is only written for a global `mcpServers` section.
+    // A project-only config gets its own hashed file, so an existing global
+    // policy for the same client must not block it.
+    if server_maps
+        .iter()
+        .any(|(_, namespace, _)| namespace == "global")
+    {
+        ensure_not_foreign(&policy_path, &client_source, force)?;
+    }
+    if env_path.exists()
+        && !force
+        && !env_is_client_state(
+            &env_path,
+            &client_source,
+            &[
+                policy_path.parent().unwrap_or_else(|| Path::new(".")),
+                env_path.parent().unwrap_or_else(|| Path::new(".")),
+            ],
+        )
+    {
+        return Err(format!(
+            "refusing to overwrite existing env file {}; pass --force or choose a different --env-file",
+            env_path.display()
+        ));
     }
 
     let mut env_values = Map::new();
@@ -207,7 +225,12 @@ pub fn wrap_with_options(
                     client_source.clone(),
                     backup.to_string_lossy(),
                 ],
-                "wrap":{"source":client_source.clone(),"client":client},
+                "wrap":{
+                    "source":client_source.clone(),
+                    "client":client,
+                    "env_file":env_path.to_string_lossy(),
+                    "lockfile":format!("mcp-lock-{}.json", &lock_hash[..8])
+                },
                 "servers":policy_servers
             });
             generated.push((
@@ -495,6 +518,56 @@ fn ensure_not_foreign(path: &Path, source: &str, force: bool) -> Result<(), Stri
     }
 }
 
+/// The env file belongs to this client when another generated policy records
+/// it, or when it is a per-client default name (`policy-*.env.json`) and a
+/// generated policy for the same source exists (old policies predate the
+/// `wrap.env_file` metadata).
+fn env_is_client_state(env_path: &Path, source: &str, directories: &[&Path]) -> bool {
+    let generated_name = env_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("policy-") && name.ends_with(".env.json"));
+    for directory in directories {
+        let Ok(entries) = fs::read_dir(directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !(name.starts_with("policy") && name.ends_with(".yaml")) {
+                continue;
+            }
+            let Ok(bytes) = fs::read(entry.path()) else {
+                continue;
+            };
+            let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+                continue;
+            };
+            let Some(metadata_source) = value.pointer("/wrap/source").and_then(Value::as_str)
+            else {
+                continue;
+            };
+            if value
+                .pointer("/wrap/env_file")
+                .and_then(Value::as_str)
+                .is_some_and(|recorded| same_path(Path::new(recorded), env_path))
+            {
+                return true;
+            }
+            if generated_name && metadata_source == source {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn same_path(left: &Path, right: &Path) -> bool {
+    match (fs::canonicalize(left), fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => left == right,
+    }
+}
+
 /// Per-client default paths keep two wraps in one directory from overwriting
 /// each other. `client` is `cursor`, `claude-code`, `claude-desktop` or
 /// `file-<hash>` for an explicit path.
@@ -502,8 +575,13 @@ pub fn default_policy_path(client: &str) -> PathBuf {
     PathBuf::from(format!("policy-{client}.yaml"))
 }
 
-pub fn default_env_path(client: &str) -> PathBuf {
-    PathBuf::from(format!("policy-{client}.env.json"))
+pub fn default_env_path(client: &str, source: &Path) -> PathBuf {
+    let absolute = absolute_path(source).unwrap_or_else(|_| source.to_owned());
+    let digest = format!(
+        "{:x}",
+        Sha256::digest(absolute.to_string_lossy().as_bytes())
+    );
+    PathBuf::from(format!("policy-{client}-{}.env.json", &digest[..8]))
 }
 
 /// Stable label for per-client default file names and wrap metadata. An

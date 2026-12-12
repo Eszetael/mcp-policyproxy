@@ -41,21 +41,42 @@ pub fn constraints_allow(server: &ServerConfig, tool: &str, arguments: &Value) -
 }
 
 /// Tripwire: reject any tool call whose decoded arguments reference the
-/// proxy's own config, lockfile, env_file or audit paths.
+/// proxy's own config, lockfile, env_file, audit paths or another client's
+/// managed state.
 ///
-/// File matches are exact after `~`/relative/`..`/symlink normalization, never
-/// substrings, so unrelated siblings such as `other/policy.yaml` stay usable.
-/// Directory matches cover the containing directory and its parent chain (a
-/// `move_file ~` would otherwise move the policy away). Directory checks run
-/// only for tool names that look destructive; reading/listing a directory must
-/// remain possible.
+/// File matches are exact after `~`/relative/`..`/`file://`/symlink
+/// normalization, never substrings, so unrelated siblings such as
+/// `other/policy.yaml` stay usable. Relative paths are resolved against every
+/// plausible base (proxy cwd, the upstream server cwd/command roots, `$HOME`
+/// and the protected tree), and a relative tail that matches a protected path
+/// is denied when the base is unknowable. Directory matches cover the
+/// containing directory and its parent chain (a `move_file ~` would otherwise
+/// move the policy away). Directory checks run only for tool names that look
+/// destructive; reading/listing a directory must remain possible.
 pub fn self_protect(arguments: &Value, protected: &ProtectedPaths, tool: &str) -> bool {
-    fn scan(v: &Value, protected: &ProtectedPaths, check_dirs: bool) -> bool {
+    self_protect_with_bases(arguments, protected, tool, &[])
+}
+
+pub fn self_protect_with_bases(
+    arguments: &Value,
+    protected: &ProtectedPaths,
+    tool: &str,
+    extra_bases: &[String],
+) -> bool {
+    fn scan(
+        v: &Value,
+        protected: &ProtectedPaths,
+        extra_bases: &[String],
+        check_dirs: bool,
+    ) -> bool {
         match v {
-            Value::String(s) => candidate_hits(s, protected, check_dirs),
-            Value::Array(values) => values.iter().any(|v| scan(v, protected, check_dirs)),
+            Value::String(s) => candidate_hits(s, protected, extra_bases, check_dirs),
+            Value::Array(values) => values
+                .iter()
+                .any(|v| scan(v, protected, extra_bases, check_dirs)),
             Value::Object(map) => map.iter().any(|(k, v)| {
-                candidate_hits(k, protected, check_dirs) || scan(v, protected, check_dirs)
+                candidate_hits(k, protected, extra_bases, check_dirs)
+                    || scan(v, protected, extra_bases, check_dirs)
             }),
             _ => false,
         }
@@ -63,7 +84,12 @@ pub fn self_protect(arguments: &Value, protected: &ProtectedPaths, tool: &str) -
     if protected.is_empty() {
         return false;
     }
-    scan(arguments, protected, tool_looks_destructive(tool))
+    scan(
+        arguments,
+        protected,
+        extra_bases,
+        tool_looks_destructive(tool),
+    )
 }
 
 fn tool_looks_destructive(tool: &str) -> bool {
@@ -75,23 +101,180 @@ fn tool_looks_destructive(tool: &str) -> bool {
     .any(|token| tool.contains(token))
 }
 
-fn candidate_hits(value: &str, protected: &ProtectedPaths, check_dirs: bool) -> bool {
+fn candidate_hits(
+    value: &str,
+    protected: &ProtectedPaths,
+    extra_bases: &[String],
+    check_dirs: bool,
+) -> bool {
     decoded_candidates(value).into_iter().any(|candidate| {
-        normalized_candidates(&candidate).iter().any(|candidate| {
-            if protected
-                .files
-                .iter()
-                .any(|path| same_path(candidate, path))
-            {
-                return true;
-            }
-            check_dirs
-                && protected
-                    .dirs
-                    .iter()
-                    .any(|dir| is_same_or_ancestor(candidate, dir))
-        })
+        if let Some(file_path) = normalize_file_uri(&candidate) {
+            return path_hits(&file_path, protected, check_dirs);
+        }
+        let expanded = expand_home(&candidate);
+        let path = PathBuf::from(&expanded);
+        if path.is_absolute() {
+            return path_hits(&expanded, protected, check_dirs);
+        }
+        // Relative path: try every plausible working directory, then fall
+        // back to a component-tail match (fail closed when the base is not
+        // knowable).
+        let bases = protected
+            .bases
+            .iter()
+            .chain(extra_bases.iter())
+            .map(PathBuf::from)
+            .collect::<Vec<_>>();
+        if bases
+            .iter()
+            .any(|base| path_hits(&base.join(&path).to_string_lossy(), protected, check_dirs))
+        {
+            return true;
+        }
+        relative_tail_hits(&expanded, protected, check_dirs)
     })
+}
+
+fn path_hits(value: &str, protected: &ProtectedPaths, check_dirs: bool) -> bool {
+    normalized_candidates(value).iter().any(|candidate| {
+        if protected
+            .files
+            .iter()
+            .any(|path| same_path(candidate, path))
+        {
+            return true;
+        }
+        check_dirs
+            && protected
+                .dirs
+                .iter()
+                .any(|dir| is_same_or_ancestor(candidate, dir))
+    })
+}
+
+fn relative_tail_hits(value: &str, protected: &ProtectedPaths, check_dirs: bool) -> bool {
+    let Some(components) = relative_components(value) else {
+        return false;
+    };
+    protected
+        .files
+        .iter()
+        .any(|path| ends_with_components(path, &components))
+        || (check_dirs
+            && protected
+                .dirs
+                .iter()
+                .any(|dir| ends_with_components(dir, &components)))
+}
+
+fn relative_components(value: &str) -> Option<Vec<String>> {
+    use std::path::Component;
+    let path = std::path::Path::new(value);
+    if path.is_absolute() {
+        return None;
+    }
+    let mut components = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => components.push(part.to_string_lossy().into_owned()),
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    if components.is_empty() {
+        None
+    } else {
+        Some(components)
+    }
+}
+
+fn ends_with_components(path: &str, components: &[String]) -> bool {
+    let parts = normalize_path(path)
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    if parts.len() < components.len() {
+        return false;
+    }
+    let tail = &parts[parts.len() - components.len()..];
+    tail.iter().zip(components).all(|(left, right)| {
+        if cfg!(windows) {
+            left.eq_ignore_ascii_case(right)
+        } else {
+            left == right
+        }
+    })
+}
+
+/// Normalize a `file:` URI to the local filesystem path it denotes:
+/// strip an empty/`localhost` host, drop query and fragment, percent-decode
+/// (including double encoding) and require an absolute path. Returns `None`
+/// for non-file values and malformed/relative file URIs.
+pub fn normalize_file_uri(value: &str) -> Option<String> {
+    let rest = value
+        .strip_prefix("file://")
+        .or_else(|| value.strip_prefix("file:"))?;
+    let cut = rest.find(['?', '#']).unwrap_or(rest.len());
+    let rest = &rest[..cut];
+    let path = if rest.starts_with('/') {
+        rest.to_owned()
+    } else {
+        let (host, tail) = match rest.split_once('/') {
+            Some((host, tail)) => (host, format!("/{tail}")),
+            None => (rest, "/".to_owned()),
+        };
+        if !(host.is_empty() || host.eq_ignore_ascii_case("localhost")) {
+            return None;
+        }
+        tail
+    };
+    let mut decoded = path;
+    for _ in 0..3 {
+        let next = urlencoding::decode(&decoded)
+            .map(|value| value.into_owned())
+            .unwrap_or_else(|_| decoded.clone());
+        if next == decoded {
+            break;
+        }
+        decoded = next;
+    }
+    if !std::path::Path::new(&decoded).is_absolute() {
+        return None;
+    }
+    Some(decoded)
+}
+
+/// Working-directory/root candidates for an upstream server: its configured
+/// `cwd` and absolute path arguments in `cmd` (a filesystem server's allowed
+/// roots).
+pub fn server_path_bases(config: &ServerConfig) -> Vec<String> {
+    let mut bases = Vec::new();
+    if let Some(cwd) = &config.cwd {
+        let absolute = if cwd.is_absolute() {
+            cwd.clone()
+        } else {
+            std::env::current_dir()
+                .map(|current| current.join(cwd))
+                .unwrap_or_else(|_| cwd.clone())
+        };
+        push_unique(&mut bases, &normalize_path(&absolute.to_string_lossy()));
+    }
+    for arg in &config.cmd {
+        let path = std::path::Path::new(arg);
+        if !path.is_absolute() {
+            continue;
+        }
+        let base = if path.is_dir() {
+            Some(path.to_path_buf())
+        } else {
+            path.parent().map(std::path::Path::to_path_buf)
+        };
+        if let Some(base) = base {
+            push_unique(&mut bases, &normalize_path(&base.to_string_lossy()));
+        }
+    }
+    bases
 }
 
 fn same_path(candidate: &str, protected: &str) -> bool {
@@ -204,6 +387,8 @@ fn push_unique(values: &mut Vec<String>, value: &str) {
 pub struct ProtectedPaths {
     pub files: Vec<String>,
     pub dirs: Vec<String>,
+    /// Directories relative call arguments may be resolved against.
+    pub bases: Vec<String>,
 }
 
 impl ProtectedPaths {
@@ -250,6 +435,19 @@ pub fn canonical_protected_paths(paths: &[String]) -> ProtectedPaths {
             current = dir.parent().map(std::path::Path::to_path_buf);
         }
     }
+    protected.bases = protected.dirs.clone();
+    if let Some(home) = std::env::var_os("HOME") {
+        push_unique(
+            &mut protected.bases,
+            &normalize_path(&home.to_string_lossy()),
+        );
+    }
+    if let Ok(current) = std::env::current_dir() {
+        push_unique(
+            &mut protected.bases,
+            &normalize_path(&current.to_string_lossy()),
+        );
+    }
     protected
 }
 
@@ -285,6 +483,122 @@ pub fn default_client_protected_paths() -> Vec<String> {
         protected.push(format!("{}.bak", path.to_string_lossy()));
     }
     protected
+}
+
+/// Directories whose managed state belongs to this installation: the policy
+/// directory itself and, below a dedicated `mcp-policyproxy` config root, the
+/// sibling per-client directories too.
+pub fn managed_state_directories(config_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut directories = vec![config_dir.to_path_buf()];
+    let dedicated =
+        if config_dir.file_name().and_then(|name| name.to_str()) == Some("mcp-policyproxy") {
+            Some(config_dir)
+        } else {
+            config_dir.parent().filter(|parent| {
+                parent.file_name().and_then(|name| name.to_str()) == Some("mcp-policyproxy")
+            })
+        };
+    if let Some(root) = dedicated {
+        if root != config_dir {
+            directories.push(root.to_path_buf());
+        }
+        if let Ok(entries) = std::fs::read_dir(root) {
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    directories.push(entry.path());
+                }
+            }
+        }
+    }
+    directories
+}
+
+/// State files managed by any `wrap` instance in the shared config directory:
+/// every generated policy (and backup), env file, lockfile and audit log, plus
+/// paths recorded in each policy's `wrap` metadata. Cross-client isolation
+/// must not depend on which policy this proxy was started with.
+pub fn managed_peer_paths(directory: &std::path::Path) -> Vec<String> {
+    let mut paths = Vec::new();
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return paths;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_policy =
+            name.starts_with("policy") && (name.ends_with(".yaml") || name.ends_with(".yaml.bak"));
+        let is_env = name.starts_with("policy") && name.ends_with(".env.json");
+        let is_lock = name.starts_with("mcp-lock") && name.ends_with(".json");
+        if is_policy || is_env || is_lock || name == "audit.jsonl" {
+            push_unique(&mut paths, &path.to_string_lossy());
+        }
+        if !is_policy || name.ends_with(".bak") {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        if let Some(env_file) = value.pointer("/wrap/env_file").and_then(Value::as_str) {
+            push_unique(&mut paths, env_file);
+        }
+        if let Some(lockfile) = value.pointer("/wrap/lockfile").and_then(Value::as_str) {
+            let lockfile = std::path::Path::new(lockfile);
+            if lockfile.is_absolute() {
+                push_unique(&mut paths, &lockfile.to_string_lossy());
+            } else {
+                push_unique(&mut paths, &directory.join(lockfile).to_string_lossy());
+            }
+        }
+        if let Some(source) = value.pointer("/wrap/source").and_then(Value::as_str) {
+            push_unique(&mut paths, source);
+            push_unique(&mut paths, &format!("{source}.bak"));
+        }
+        if let Some(extra) = value.get("protected_paths").and_then(Value::as_array) {
+            for item in extra {
+                if let Some(item) = item.as_str() {
+                    push_unique(&mut paths, item);
+                }
+            }
+        }
+    }
+    paths
+}
+
+/// Apply the path side of the tool policy to a file-backed resource URI.
+/// `deny_tools` patterns that deny ordinary file-reading tools also deny the
+/// equivalent resource channel, and every `arg_constraints` deny regex is
+/// matched against the normalized path.
+pub fn resource_path_allowed(server: &ServerConfig, path: &str) -> bool {
+    const READ_TOOLS: [&str; 7] = [
+        "read",
+        "read_file",
+        "read_text_file",
+        "read_multiple_files",
+        "read_media_file",
+        "read_resource",
+        "fs_read",
+    ];
+    if READ_TOOLS
+        .iter()
+        .any(|tool| matches_any(&server.deny_tools, tool))
+    {
+        return false;
+    }
+    for constraint in &server.arg_constraints {
+        let Ok(regex) = regex::Regex::new(&constraint.deny_regex) else {
+            return false;
+        };
+        if decoded_candidates(path)
+            .iter()
+            .any(|candidate| regex.is_match(candidate))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// Candidate strings evaluated by policy checks: the raw value, its NFKC
@@ -465,5 +779,129 @@ mod tests {
                 "read_file"
             ));
         }
+    }
+
+    #[test]
+    fn file_uris_are_normalized_before_self_protect() {
+        let root = fixture("file-uri");
+        let policy = root.join("policy.yaml");
+        std::fs::write(&policy, b"version: 1").unwrap();
+        let protected = canonical_protected_paths(&[policy.to_string_lossy().into_owned()]);
+        let path = policy.to_string_lossy().into_owned();
+        let encoded = path.replacen("policy.yaml", "%70olicy.yaml", 1);
+        for uri in [
+            format!("file://{path}"),
+            format!("file://localhost{path}"),
+            format!("file://{path}?x=1"),
+            format!("file://{path}#fragment"),
+            format!("file:{path}"),
+            format!("file://localhost{encoded}"),
+            format!("file://{encoded}?a=b#c"),
+        ] {
+            assert!(
+                self_protect(&json!({"uri": uri}), &protected, "read_resource"),
+                "URI bypassed self-protect: {uri}"
+            );
+        }
+        // A non-localhost file host is rejected by normalization and cannot
+        // smuggle the protected path in.
+        assert!(normalize_file_uri("file://evil.example/etc/passwd").is_none());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn relative_paths_resolve_against_server_roots_and_tails() {
+        let root = fixture("relative");
+        let server_root = root.join("home");
+        std::fs::create_dir_all(server_root.join(".cursor")).unwrap();
+        let protected_file = server_root.join(".cursor/mcp.json.bak");
+        std::fs::write(&protected_file, b"secret").unwrap();
+        let policy = server_root.join("policy-cursor.env.json");
+        std::fs::write(&policy, b"{}").unwrap();
+        let protected = canonical_protected_paths(&[
+            protected_file.to_string_lossy().into_owned(),
+            policy.to_string_lossy().into_owned(),
+        ]);
+        let server = ServerConfig {
+            cmd: vec![
+                "server-filesystem".into(),
+                server_root.to_string_lossy().into_owned(),
+            ],
+            ..ServerConfig::default()
+        };
+        let bases = server_path_bases(&server);
+        assert!(bases.iter().any(|base| base.ends_with("/home")));
+
+        for relative in [".cursor/mcp.json.bak", "policy-cursor.env.json"] {
+            assert!(
+                self_protect_with_bases(
+                    &json!({"path": relative}),
+                    &protected,
+                    "read_text_file",
+                    &bases
+                ),
+                "relative bypass: {relative}"
+            );
+        }
+        // A sibling with the same basename but a different parent stays usable.
+        assert!(!self_protect_with_bases(
+            &json!({"path": "other/policy-cursor.env.json"}),
+            &protected,
+            "read_text_file",
+            &bases
+        ));
+        // A relative directory move is caught too.
+        assert!(self_protect_with_bases(
+            &json!({"source": ".cursor", "destination": "moved"}),
+            &protected,
+            "move_file",
+            &bases
+        ));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn file_resources_apply_tool_denies_and_arg_constraints() {
+        let directory = fixture("resources");
+        let server = ServerConfig {
+            deny_tools: vec!["read_*".into()],
+            ..ServerConfig::default()
+        };
+        assert!(!resource_path_allowed(&server, "/home/user/data/.env"));
+        let allowed_server = ServerConfig::default();
+        assert!(resource_path_allowed(
+            &allowed_server,
+            "/home/user/data/report.txt"
+        ));
+        let constrained = ServerConfig {
+            arg_constraints: vec![crate::config::ArgConstraint {
+                tool: "read_text_file".into(),
+                pointer: "/path".into(),
+                deny_regex: r"(?i)\.env$".into(),
+            }],
+            ..ServerConfig::default()
+        };
+        assert!(!resource_path_allowed(&constrained, "/home/user/data/.env"));
+        assert!(resource_path_allowed(
+            &constrained,
+            "/home/user/data/.env.txt"
+        ));
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn dedicated_config_root_covers_sibling_client_directories() {
+        let root = fixture("siblings");
+        let dedicated = root.join(".config/mcp-policyproxy");
+        let cc1 = dedicated.join("cc1");
+        let cc2 = dedicated.join("cc2");
+        std::fs::create_dir_all(&cc1).unwrap();
+        std::fs::create_dir_all(&cc2).unwrap();
+        std::fs::write(cc2.join("policy.yaml"), b"{}").unwrap();
+        let directories = managed_state_directories(&cc1);
+        assert!(directories.iter().any(|dir| dir == &cc2), "{directories:?}");
+        let paths = managed_peer_paths(&cc2);
+        assert!(paths.iter().any(|path| path.ends_with("cc2/policy.yaml")));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

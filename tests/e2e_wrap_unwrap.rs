@@ -321,6 +321,105 @@ fn wrap_preserves_variable_references_for_runtime_expansion() {
 }
 
 #[test]
+fn peer_client_state_is_protected_from_another_proxy() {
+    use mcp_policyproxy::{config::Config, lockfile::Lockfile, policy, proxy::Proxy};
+
+    let dir = tempfile::tempdir().unwrap();
+    let client_a = dir.path().join("a.json");
+    let client_b = dir.path().join("b.json");
+    fs::write(
+        &client_a,
+        serde_json::to_vec(&serde_json::json!({
+            "mcpServers": {"a": {"command": "node", "env": {"TOKEN": "a-secret"}}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        &client_b,
+        serde_json::to_vec(&serde_json::json!({
+            "mcpServers": {"b": {"command": "node", "env": {"TOKEN": "b-secret"}}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let policy_a = dir.path().join("policy-a.yaml");
+    let env_a = dir.path().join("policy-a.env.json");
+    let policy_b = dir.path().join("policy-b.yaml");
+    let env_b = dir.path().join("policy-b.env.json");
+    wrap::wrap(&client_a, &policy_a, &env_a).unwrap();
+    wrap::wrap(&client_b, &policy_b, &env_b).unwrap();
+    let peer: Value = serde_json::from_slice(&fs::read(&policy_b).unwrap()).unwrap();
+    let lock_b = dir.path().join(peer["lockfile"]["path"].as_str().unwrap());
+
+    let config: Config = serde_saphyr::from_str(&fs::read_to_string(&policy_a).unwrap()).unwrap();
+    let proxy = Proxy::new(
+        config,
+        Lockfile {
+            version: 1,
+            ..Lockfile::default()
+        },
+        policy_a.clone(),
+    );
+    for target in [&policy_b, &env_b, &lock_b] {
+        assert!(
+            proxy
+                .protected
+                .files
+                .iter()
+                .any(|path| path.ends_with(&target.to_string_lossy().to_string())),
+            "peer state not protected: {}",
+            target.display()
+        );
+        assert!(
+            policy::self_protect(
+                &serde_json::json!({"path": target}),
+                &proxy.protected,
+                "read_file"
+            ),
+            "peer state readable: {}",
+            target.display()
+        );
+    }
+}
+
+#[test]
+fn project_only_and_global_wraps_with_default_names_do_not_collide() {
+    let dir = tempfile::tempdir().unwrap();
+    let global_client = dir.path().join("global.json");
+    let project_client = dir.path().join("project.json");
+    fs::write(
+        &global_client,
+        serde_json::to_vec(&serde_json::json!({
+            "mcpServers": {"global": {"command": "node"}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        &project_client,
+        serde_json::to_vec(&serde_json::json!({
+            "projects": {"/repo": {"mcpServers": {"project": {"command": "node"}}}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let base = dir.path().join("policy-claude-code.yaml");
+    let global_env = dir.path().join("policy-claude-code-global.env.json");
+    let project_env = dir.path().join("policy-claude-code-project.env.json");
+    wrap::wrap(&global_client, &base, &global_env).unwrap();
+    // Project-only wrap reuses the same default policy base name but has its
+    // own hashed policy and env file: it must not be refused.
+    let project = wrap::wrap(&project_client, &base, &project_env).unwrap();
+    assert_ne!(project.policy_path, base);
+    assert!(project.policy_path.exists());
+
+    // wrap -> unwrap -> wrap for a project-only config (same env file).
+    wrap::unwrap(&project_client).unwrap();
+    wrap::wrap(&project_client, &base, &project_env).unwrap();
+}
+
+#[test]
 fn resolves_client_paths_for_supported_ides() {
     let explicit = PathBuf::from("/tmp/explicit-mcp.json");
     assert_eq!(

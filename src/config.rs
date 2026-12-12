@@ -29,6 +29,12 @@ pub struct Config {
 pub struct WrapMetadata {
     pub source: String,
     pub client: String,
+    /// Absolute env/secrets file used by this generated policy, when known.
+    #[serde(default)]
+    pub env_file: Option<String>,
+    /// Lockfile path recorded in the generated policy.
+    #[serde(default)]
+    pub lockfile: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

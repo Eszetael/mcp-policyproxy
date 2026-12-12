@@ -320,6 +320,59 @@ done
     manager.shutdown().await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn literal_and_empty_env_values_do_not_break_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = dir.path().join("secrets.json");
+    fs::write(
+        &secrets,
+        br#"{"EMPTY_KEY":"","LITERAL_KEY":"pa${ss","PARTIAL_KEY":"Pa${w0rd}!","TOKEN":"tok"}"#,
+    )
+    .unwrap();
+    let script = r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"id":"mcp-policyproxy-init"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":"mcp-policyproxy-init","result":{}}'
+      ;;
+    *'"method":"tools/list"'*)
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[],\"echo\":\"$EMPTY|$LITERAL|$PARTIAL|$MISSING|$1|$2\"}}"
+      ;;
+  esac
+done
+"#;
+    let mut env = std::collections::BTreeMap::new();
+    env.insert("EMPTY".to_string(), "${EMPTY_KEY}".to_string());
+    env.insert("LITERAL".to_string(), "${LITERAL_KEY}".to_string());
+    env.insert("PARTIAL".to_string(), "${PARTIAL_KEY}".to_string());
+    env.insert("MISSING".to_string(), "${UNSET_X}".to_string());
+    let config = ServerConfig {
+        cmd: vec![
+            "sh".into(),
+            "-c".into(),
+            script.into(),
+            "x".into(),
+            "prefix${X}suffix".into(),
+            "${TOKEN}".into(),
+        ],
+        env,
+        env_file: Some(secrets),
+        ..ServerConfig::default()
+    };
+    let manager = UpstreamManager::default();
+    let response = manager
+        .call("literal", &config, "tools/list", json!({}), json!(1))
+        .await
+        .unwrap();
+    assert_eq!(
+        response["result"]["echo"], "|pa${ss|Pa${w0rd}!|${UNSET_X}|prefix${X}suffix|tok",
+        "{response:?}"
+    );
+    manager.shutdown().await;
+}
+
 #[cfg(target_os = "linux")]
 async fn read_pid(path: &std::path::Path) -> u32 {
     for _ in 0..300 {

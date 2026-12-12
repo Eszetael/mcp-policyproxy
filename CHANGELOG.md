@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Self-protect resolves relative arguments against the upstream server's
+  `cwd`, its absolute command roots, `$HOME`, the protected tree and a
+  fail-closed path-tail match, not only the proxy cwd.
+- `resources/read` normalizes `file:` URIs (empty/`localhost` host,
+  percent-decoding, query/fragment removal) before self-protect, and applies
+  the server's read-tool `deny_tools` and `arg_constraints` to file-backed
+  resources.
+- Env/header expansion no longer fails startup on empty, unknown or malformed
+  client values; `${VAR}`, `${env:VAR}` and `${VAR:-default}` still expand,
+  `$${...}` escapes, and embedded `${...}` in command args is passed through
+  untouched.
+- Every proxy protects all `wrap`-managed policies, env files and lockfiles in
+  the shared config directory (and paths recorded in wrap metadata), so one
+  client cannot read or rewrite another client's state.
+- Per-client default env files include a config hash, and project-only
+  `wrap -> unwrap -> wrap` no longer needs `--force`.
 - `wrap`-generated policies no longer label every server `private` + `egress`
   with a self-triggering Lethal Trifecta rule: stdio servers are `local`, HTTP
   servers are `egress`, and generated `taint.rules` are empty. README documents
