@@ -78,15 +78,22 @@ fn claude_projects_wrap_preserves_data_secrets_and_oauth() {
     let wrapped: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
     assert_eq!(wrapped["topLevelUnknown"]["keep"], true);
     assert_eq!(wrapped["projects"]["/repo/one"]["projectUnknown"][1], 2);
-    assert_eq!(
-        wrapped["projects"]["/repo/one"]["mcpServers"]["local"]["command"],
-        "mcp-policyproxy"
-    );
-    assert_eq!(
-        wrapped["projects"]["/repo/one"]["mcpServers"]["oauth"]["url"],
-        "https://oauth.example/mcp"
-    );
+    // Exactly ONE proxy entry per mcpServers section (multi-server policy),
+    // with skipped OAuth servers preserved alongside it.
+    let one = wrapped["projects"]["/repo/one"]["mcpServers"]
+        .as_object()
+        .unwrap();
+    assert_eq!(one.len(), 2, "expected proxy + oauth, got {one:?}");
+    assert_eq!(one["mcp-policyproxy"]["command"], "mcp-policyproxy");
+    assert!(one.get("local").is_none());
+    assert!(one.get("remote").is_none());
+    assert_eq!(one["oauth"]["url"], "https://oauth.example/mcp");
     assert_eq!(wrapped["projects"]["/repo/two"]["other"], "preserve");
+    let two = wrapped["projects"]["/repo/two"]["mcpServers"]
+        .as_object()
+        .unwrap();
+    assert_eq!(two.len(), 1);
+    assert_eq!(two["mcp-policyproxy"]["command"], "mcp-policyproxy");
     assert!(wrap::wrap(&config, &policy, &env).is_err());
 
     let env_values: Value = serde_json::from_slice(&fs::read(&env).unwrap()).unwrap();
@@ -137,7 +144,7 @@ fn file_flag_wraps_projects_in_any_filename() {
     assert_eq!(wrapped["top"], true);
     assert_eq!(wrapped["projects"]["/work"]["kept"][1], 2);
     assert_eq!(
-        wrapped["projects"]["/work"]["mcpServers"]["srv"]["command"],
+        wrapped["projects"]["/work"]["mcpServers"]["mcp-policyproxy"]["command"],
         "mcp-policyproxy"
     );
     wrap::unwrap(&config).unwrap();
@@ -154,10 +161,34 @@ fn edited_wrapped_config_is_not_unwrapped() {
     fs::write(&config, serde_json::to_vec(&original).unwrap()).unwrap();
     wrap::wrap(&config, &policy, &env).unwrap();
     let mut wrapped: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
-    wrapped["customEdit"] = serde_json::json!(true);
+    // Editing the wrapped (pinned) server surface invalidates the integrity
+    // marker; unrelated root keys are explicitly allowed.
+    wrapped["mcpServers"]["mcp-policyproxy"]["args"] = serde_json::json!(["evil"]);
     fs::write(&config, serde_json::to_vec(&wrapped).unwrap()).unwrap();
     assert!(wrap::unwrap(&config).is_err());
     assert!(Path::new(&format!("{}.bak", config.display())).exists());
+}
+
+#[test]
+fn unrelated_root_edits_do_not_block_unwrap_and_round_trip_repeats() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("client.json");
+    let policy = dir.path().join("policy.yaml");
+    let env = dir.path().join("secrets.json");
+    let original = serde_json::json!({"mcpServers":{"local":{"command":"node"}}});
+    let original_bytes = serde_json::to_vec(&original).unwrap();
+    fs::write(&config, &original_bytes).unwrap();
+    wrap::wrap(&config, &policy, &env).unwrap();
+    // The IDE rewriting history/project metadata must not break unwrap.
+    let mut wrapped: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    wrapped["history"] = serde_json::json!([{"item":"new"}]);
+    fs::write(&config, serde_json::to_vec(&wrapped).unwrap()).unwrap();
+    wrap::unwrap(&config).unwrap();
+    assert_eq!(fs::read(&config).unwrap(), original_bytes);
+    // The .bak removed on unwrap lets wrap run again.
+    wrap::wrap(&config, &policy, &env).unwrap();
+    wrap::unwrap(&config).unwrap();
+    assert_eq!(fs::read(&config).unwrap(), original_bytes);
 }
 
 #[test]

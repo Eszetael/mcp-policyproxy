@@ -2,6 +2,7 @@ use crate::{config::ServerConfig, session::Session};
 use globset::{GlobBuilder, GlobMatcher};
 use serde_json::Value;
 use std::borrow::Cow;
+use std::path::PathBuf;
 
 pub fn allowed(server: &ServerConfig, tool: &str, annotations_read_only_pinned: bool) -> bool {
     if matches_any(&server.deny_tools, tool) {
@@ -39,27 +40,134 @@ pub fn constraints_allow(server: &ServerConfig, tool: &str, arguments: &Value) -
     true
 }
 
+/// Tripwire: reject any tool call whose decoded arguments reference the
+/// proxy's own config, lockfile, env_file or audit paths. Paths are
+/// canonicalized at startup and matched against normalized candidate
+/// components, the file name, the parent directory and de-globbed variants.
 pub fn self_protect(arguments: &Value, protected_paths: &[String]) -> bool {
     fn scan(v: &Value, paths: &[String]) -> bool {
         match v {
-            Value::String(s) => decoded_candidates(s)
-                .iter()
-                .any(|candidate| paths.iter().any(|p| !p.is_empty() && candidate.contains(p))),
+            Value::String(s) => candidate_hits(s, paths),
             Value::Array(values) => values.iter().any(|v| scan(v, paths)),
             Value::Object(map) => map
                 .iter()
-                .any(|(k, v)| scan(&Value::String(k.clone()), paths) || scan(v, paths)),
+                .any(|(k, v)| candidate_hits(k, paths) || scan(v, paths)),
             _ => false,
         }
     }
     scan(arguments, protected_paths)
 }
 
-fn decoded_candidates(value: &str) -> Vec<String> {
+fn candidate_hits(value: &str, paths: &[String]) -> bool {
+    if paths.is_empty() {
+        return false;
+    }
+    decoded_candidates(value).into_iter().any(|candidate| {
+        let expanded = expand_home(&candidate);
+        let normalized = normalize_path(&expanded);
+        let deglobbed = normalized
+            .chars()
+            .filter(|c| !matches!(c, '*' | '?' | '[' | ']'))
+            .collect::<String>();
+        let lowered = normalized.to_lowercase();
+        let lowered_deglobbed = deglobbed.to_lowercase();
+        paths.iter().any(|path| {
+            let needle = path.to_lowercase();
+            !needle.is_empty() && (lowered.contains(&needle) || lowered_deglobbed.contains(&needle))
+        })
+    })
+}
+
+fn expand_home(value: &str) -> String {
+    let mut text = value.replace("${HOME}", &home_dir());
+    text = text.replace("$HOME", &home_dir());
+    if let Some(rest) = text.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home)
+            .join(rest)
+            .to_string_lossy()
+            .into_owned();
+    }
+    text
+}
+
+fn home_dir() -> String {
+    std::env::var("HOME").unwrap_or_default()
+}
+
+fn normalize_path(value: &str) -> String {
+    let mut path = value.replace('\\', "/");
+    while path.contains("//") {
+        path = path.replace("//", "/");
+    }
+    while path.contains("/./") {
+        path = path.replace("/./", "/");
+    }
+    path
+}
+
+/// Build the canonical needles used by the self-protect tripwire: absolute
+/// path, a `~` form, the file name and the containing directory for every
+/// protected file.
+pub fn canonical_protected_paths(paths: &[String]) -> Vec<String> {
+    let mut needles = Vec::new();
+    for raw in paths {
+        if raw.is_empty() {
+            continue;
+        }
+        let expanded = expand_home(raw);
+        let path = PathBuf::from(&expanded);
+        let absolute = if path.is_absolute() {
+            path.clone()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(&path))
+                .unwrap_or(path.clone())
+        };
+        let canonical = std::fs::canonicalize(&absolute).unwrap_or(absolute);
+        let text = canonical.to_string_lossy().to_string();
+        push_unique(&mut needles, &text);
+        if let Some(home) = std::env::var_os("HOME")
+            && let Ok(rest) = canonical.strip_prefix(&home)
+        {
+            push_unique(&mut needles, &format!("~/{}", rest.to_string_lossy()));
+        }
+        if let Some(name) = canonical.file_name().and_then(|v| v.to_str())
+            && name.len() >= 4
+        {
+            push_unique(&mut needles, name);
+        }
+        if let Some(parent) = canonical.parent() {
+            let parent = parent.to_string_lossy().to_string();
+            if parent.len() > 1 {
+                push_unique(&mut needles, &parent);
+            }
+        }
+        push_unique(&mut needles, &normalize_path(&expanded));
+    }
+    needles
+}
+
+fn push_unique(needles: &mut Vec<String>, value: &str) {
+    if !value.is_empty() && !needles.iter().any(|existing| existing == value) {
+        needles.push(value.to_owned());
+    }
+}
+
+/// Candidate strings evaluated by policy checks: the raw value, its NFKC
+/// normalized form with zero-width controls removed, a percent-decoded
+/// variant and one base64-decoded variant (payloads >= 20 chars).
+pub fn decoded_candidates(value: &str) -> Vec<String> {
     let mut candidates = vec![value.to_owned()];
+    let normalized = crate::dlp::normalize(value);
+    if normalized != value {
+        candidates.push(normalized);
+    }
     let decoded = urlencoding::decode(value).unwrap_or(Cow::Borrowed(value));
-    if decoded.as_ref() != value {
-        candidates.push(decoded.into_owned());
+    let decoded = crate::dlp::normalize(&decoded);
+    if !candidates.iter().any(|candidate| candidate == &decoded) {
+        candidates.push(decoded);
     }
     if value.len() >= 20 {
         use base64::Engine;
@@ -71,7 +179,10 @@ fn decoded_candidates(value: &str) -> Vec<String> {
             if let Ok(bytes) = engine.decode(value)
                 && let Ok(text) = String::from_utf8(bytes)
             {
-                candidates.push(text);
+                let text = crate::dlp::normalize(&text);
+                if !candidates.iter().any(|candidate| candidate == &text) {
+                    candidates.push(text);
+                }
                 break;
             }
         }

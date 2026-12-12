@@ -7,7 +7,7 @@ use std::{
 };
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub version: u32,
     pub defaults: Defaults,
@@ -19,7 +19,7 @@ pub struct Config {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Defaults {
     pub on_error: String,
     pub list_timeout_ms: u64,
@@ -29,20 +29,20 @@ pub struct Defaults {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct CircuitConfig {
     pub failures: usize,
     pub cooldown_s: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct LockConfig {
     pub path: PathBuf,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct LazyConfig {
     pub mode: String,
     pub threshold_tools: usize,
@@ -51,7 +51,7 @@ pub struct LazyConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct DlpConfig {
     pub inbound_mode: String,
     pub outbound_mode: String,
@@ -59,14 +59,14 @@ pub struct DlpConfig {
     pub detectors: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct TaintConfig {
     pub rules: Vec<TaintRule>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct TaintRule {
     pub when_tainted: Vec<String>,
     pub on_target: Vec<String>,
@@ -75,13 +75,25 @@ pub struct TaintRule {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ToolRef {
     pub server: String,
     pub tool: String,
 }
 
+/// Per-tool taint acquisition (SPEC §3.4): when the call's JSON Pointer value
+/// matches one of `path_glob`, `add_labels` are added to the session.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TaintOnRule {
+    pub tool: String,
+    pub pointer: String,
+    pub path_glob: Vec<String>,
+    pub add_labels: Vec<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ServerConfig {
     pub transport: String,
     pub cmd: Vec<String>,
@@ -96,9 +108,11 @@ pub struct ServerConfig {
     pub allow_tools: Vec<String>,
     pub deny_tools: Vec<String>,
     pub arg_constraints: Vec<ArgConstraint>,
+    pub taint_on: Vec<TaintOnRule>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ArgConstraint {
     pub tool: String,
     pub pointer: String,
@@ -176,6 +190,25 @@ impl Default for DlpConfig {
         }
     }
 }
+impl Default for TaintConfig {
+    /// Fail-closed safe default: the Lethal Trifecta rule is always present
+    /// unless the user replaces the rule list explicitly.
+    fn default() -> Self {
+        Self {
+            rules: vec![safe_default_rule()],
+        }
+    }
+}
+
+pub fn safe_default_rule() -> TaintRule {
+    TaintRule {
+        when_tainted: vec!["private".into(), "secret_seen".into()],
+        on_target: vec!["egress".into()],
+        action: "deny".into(),
+        exempt_tools: Vec::new(),
+    }
+}
+
 impl Default for TaintRule {
     fn default() -> Self {
         Self {
@@ -202,6 +235,7 @@ impl Default for ServerConfig {
             allow_tools: Vec::new(),
             deny_tools: Vec::new(),
             arg_constraints: Vec::new(),
+            taint_on: Vec::new(),
         }
     }
 }
@@ -252,11 +286,17 @@ impl Config {
             return Err("frame and scan limits must be positive".into());
         }
         for (server, config) in &self.servers {
-            if !valid_identifier(server) {
+            if !valid_server_id(server) {
                 return Err(format!("invalid server id: {server}"));
             }
             if !matches!(config.transport.as_str(), "stdio" | "http") {
                 return Err(format!("invalid transport for {server}"));
+            }
+            if !matches!(
+                config.protocol.as_str(),
+                "auto" | crate::bridge::PROTOCOL_2025 | crate::bridge::PROTOCOL_2026
+            ) {
+                return Err(format!("invalid protocol for {server}"));
             }
             if config.transport == "stdio" && config.cmd.is_empty() {
                 return Err(format!("stdio server {server} has no cmd"));
@@ -269,6 +309,18 @@ impl Config {
                     .map_err(|e| format!("invalid deny_regex: {e}"))?;
                 if !constraint.pointer.starts_with('/') && !constraint.pointer.is_empty() {
                     return Err(format!("invalid JSON pointer: {}", constraint.pointer));
+                }
+            }
+            for rule in &config.taint_on {
+                if rule.pointer.is_empty() || !rule.pointer.starts_with('/') {
+                    return Err(format!("invalid taint_on pointer for {server}"));
+                }
+                for pattern in &rule.path_glob {
+                    GlobBuilder::new(pattern)
+                        .case_insensitive(true)
+                        .literal_separator(false)
+                        .build()
+                        .map_err(|e| e.to_string())?;
                 }
             }
             for pattern in config.allow_tools.iter().chain(&config.deny_tools) {
@@ -313,4 +365,55 @@ pub fn valid_identifier(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+}
+
+/// Server ids must never contain `__`, which is the canonical
+/// `server__tool` separator and would make exposed names ambiguous.
+pub fn valid_server_id(value: &str) -> bool {
+    valid_identifier(value) && !value.contains("__")
+}
+
+/// `policy.example.yaml` must remain parseable under `deny_unknown_fields`.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn example_policy_parses_and_validates() {
+        let config: Config = serde_saphyr::from_str(include_str!("../policy.example.yaml"))
+            .expect("policy.example.yaml must parse");
+        config
+            .validate()
+            .expect("policy.example.yaml must validate");
+        assert_eq!(
+            config.servers["filesystem"].taint_on[0].add_labels,
+            vec!["private".to_string()]
+        );
+        assert_eq!(
+            config.taint.rules[0].when_tainted,
+            vec!["private", "secret_seen"]
+        );
+    }
+
+    #[test]
+    fn unknown_fields_and_double_underscore_server_ids_fail_closed() {
+        let typo = r#"version: 1
+servers:
+  srv:
+    transport: stdio
+    cmd: ["true"]
+    taintt_on: []
+"#;
+        assert!(serde_saphyr::from_str::<Config>(typo).is_err());
+        let collision = r#"version: 1
+servers:
+  a__b:
+    transport: stdio
+    cmd: ["true"]
+"#;
+        let config: Config = serde_saphyr::from_str(collision).unwrap();
+        assert!(config.validate().is_err());
+        assert!(!valid_server_id("a__b"));
+        assert!(valid_identifier("a__b"));
+    }
 }

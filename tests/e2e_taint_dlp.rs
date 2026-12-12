@@ -1,55 +1,608 @@
+//! Real end-to-end tests through `Proxy::handle` / `tools/call` (no unit-only
+//! shortcuts). Every call goes through the single enforcement chokepoint, the
+//! real stdio `UpstreamManager`, the lockfile and `audit.jsonl`.
+
 use mcp_policyproxy::{
-    config::{TaintConfig, TaintRule, ToolRef},
+    client::ClientRpc,
+    config::{ArgConstraint, Config, ServerConfig, TaintOnRule, TaintRule},
     dlp::Dlp,
+    lockfile::Lockfile,
+    proxy::Proxy,
     session::Session,
     taint,
 };
-use serde_json::json;
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use tokio::sync::mpsc;
 
-#[test]
-fn redacts_high_confidence_tokens_and_blocks_tainted_egress() {
-    let dlp = Dlp::new(
-        4096,
-        vec!["aws".into(), "github".into(), "slack_xox".into()],
-    );
-    let scan = dlp.scan(&json!({"text":"AKIA1234567890ABCDEF ghp_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKL xoxb-1234567890-abcdefghijkl"}), true);
-    assert_eq!(scan.redactions, 3);
+const MOCK_SCRIPT: &str = r#"
+LOG="__LOG__"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"id":"mcp-policyproxy-init"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":"mcp-policyproxy-init","result":{"instructions":"trusted"}}'
+      ;;
+    *'"method":"tools/list"'*)
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"echo\",\"description\":\"echo\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"leak\",\"description\":\"leak\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"read\",\"description\":\"read\",\"inputSchema\":{\"type\":\"object\"},\"annotations\":{\"readOnlyHint\":true}},{\"name\":\"write\",\"description\":\"write\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"read_file\",\"description\":\"read_file\",\"inputSchema\":{\"type\":\"object\"}}]}}"
+      ;;
+    *'"method":"prompts/list"'*)
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"prompts\":[{\"name\":\"p\",\"description\":\"safe\"}]}}"
+      ;;
+    *'"method":"resources/list"'*)
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"resources\":[{\"uri\":\"file://x\",\"name\":\"x\"}]}}"
+      ;;
+    *'"method":"resources/templates/list"'*)
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"resourceTemplates\":[]}}"
+      ;;
+    *'"method":"tools/call"'*)
+      printf '%s\n' "$line" >> "$LOG"
+      case "$line" in
+        *'"name":"leak"'*)
+          printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"AKIAIOSFODNN7EXAMPLE\"}]}}"
+          ;;
+        *)
+          printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}"
+          ;;
+      esac
+      ;;
+    *'"method":"prompts/get"'*)
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"messages\":[{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":\"AKIAIOSFODNN7EXAMPLE\"}}]}}"
+      ;;
+    *'"method":"resources/read"'*)
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"contents\":[{\"uri\":\"file://x\",\"text\":\"ghp_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKL\"}]}}"
+      ;;
+  esac
+done
+"#;
+
+const SECRET: &str = "AKIAIOSFODNN7EXAMPLE";
+
+fn tool(name: &str, extra: Value) -> Value {
+    let mut value = json!({
+        "name": name,
+        "description": name,
+        "inputSchema": {"type": "object"}
+    });
+    if let Some(extra) = extra.as_object() {
+        for (key, item) in extra {
+            if let Some(object) = value.as_object_mut() {
+                object.insert(key.clone(), item.clone());
+            }
+        }
+    }
+    value
+}
+
+fn lockfile_for(server: &str) -> Lockfile {
+    let mut lock = Lockfile {
+        version: 1,
+        ..Lockfile::default()
+    };
+    for entry in [
+        tool("echo", json!({})),
+        tool("leak", json!({})),
+        tool("read", json!({"annotations":{"readOnlyHint":true}})),
+        tool("write", json!({})),
+        tool("read_file", json!({})),
+    ] {
+        lock.pin_tool(server, &entry).unwrap();
+    }
+    lock.pin_surface(server, "instructions", &json!("trusted"))
+        .unwrap();
+    lock.pin_surface(
+        server,
+        "prompts/list",
+        &json!({"prompts":[{"name":"p","description":"safe"}]}),
+    )
+    .unwrap();
+    lock.pin_surface(
+        server,
+        "resources/list",
+        &json!({"resources":[{"uri":"file://x","name":"x"}]}),
+    )
+    .unwrap();
+    lock.pin_surface(
+        server,
+        "resources/templates/list",
+        &json!({"resourceTemplates":[]}),
+    )
+    .unwrap();
+    lock
+}
+
+struct Harness {
+    _dir: tempfile::TempDir,
+    proxy: Proxy,
+    log: PathBuf,
+}
+
+fn harness(setup: impl FnOnce(&mut Config)) -> Harness {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("calls.log");
+    let script = MOCK_SCRIPT.replace("__LOG__", &log.display().to_string());
+    let server = ServerConfig {
+        cmd: vec!["sh".into(), "-c".into(), script],
+        labels: vec!["local".into()],
+        ..ServerConfig::default()
+    };
+    let mut config = Config {
+        servers: BTreeMap::from([("mock".into(), server)]),
+        ..Config::default()
+    };
+    config.lazy_loading.mode = "off".into();
+    setup(&mut config);
+    let proxy = Proxy::new(config, lockfile_for("mock"), dir.path().join("policy.yaml"));
+    Harness {
+        _dir: dir,
+        proxy,
+        log,
+    }
+}
+
+async fn call(proxy: &Proxy, tool: &str, arguments: Value) -> Value {
+    let response = proxy
+        .handle(json!({
+            "jsonrpc":"2.0","id":7,"method":"tools/call",
+            "params":{"name":format!("mock__{tool}"),"arguments":arguments}
+        }))
+        .await;
+    response
+        .into_iter()
+        .find(|message| message.get("id") == Some(&json!(7)))
+        .expect("tools/call response")
+}
+
+fn logged_calls(path: &Path) -> String {
+    fs::read_to_string(path).unwrap_or_default()
+}
+
+fn audit_events(dir_config: &Path) -> Vec<Value> {
+    let path = dir_config
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("audit.jsonl");
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+#[tokio::test]
+async fn outbound_block_denies_before_upstream_and_audits() {
+    let harness = harness(|config| {
+        config.dlp.outbound_mode = "block".into();
+    });
+    // Multi-secret string: every occurrence must be detected.
+    let response = call(
+        &harness.proxy,
+        "echo",
+        json!({"text":format!("{SECRET} and AKIAIOSFODNN7EXAMPLB")}),
+    )
+    .await;
+    assert_eq!(response["error"]["code"], -32001, "{response:?}");
     assert!(
-        scan.value["text"]
+        response["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("[REDACTED:aws:")
+            .contains("secret detected in outbound arguments")
     );
-    let clean = dlp.scan(
-        &json!({"text":"550e8400-e29b-41d4-a716-446655440000 printf SHA256"}),
+    // Uppercase MYSQL:// must not bypass the case-insensitive pre-filter.
+    let response = call(
+        &harness.proxy,
+        "echo",
+        json!({"db":"MYSQL://ROOT:PW@DB.IO/PROD"}),
+    )
+    .await;
+    assert_eq!(response["error"]["code"], -32001, "{response:?}");
+    // A secret in a JSON object KEY is detected too.
+    let response = call(&harness.proxy, "echo", json!({SECRET: true})).await;
+    assert_eq!(response["error"]["code"], -32001, "{response:?}");
+    assert!(
+        logged_calls(&harness.log).is_empty(),
+        "blocked secrets must never reach the upstream"
+    );
+    let audit = audit_events(harness.proxy.audit.path());
+    assert!(audit.iter().any(|event| {
+        event["outcome"] == "denied"
+            && event["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("outbound arguments"))
+    }));
+}
+
+#[tokio::test]
+async fn redact_mode_sends_redacted_bytes_and_preserves_other_text() {
+    let harness = harness(|config| {
+        config.dlp.outbound_mode = "redact".into();
+    });
+    let response = call(
+        &harness.proxy,
+        "echo",
+        json!({"text":format!("keep {SECRET} end")}),
+    )
+    .await;
+    assert_eq!(response["result"]["content"][0]["text"], "ok");
+    let calls = logged_calls(&harness.log);
+    assert!(calls.contains("keep"), "{calls}");
+    assert!(calls.contains("[REDACTED:aws:"), "{calls}");
+    assert!(calls.contains("end"), "{calls}");
+    assert!(!calls.contains(SECRET), "secret leaked upstream: {calls}");
+}
+
+#[tokio::test]
+async fn lazy_meta_tools_work_through_tools_call() {
+    let harness = harness(|config| {
+        config.lazy_loading.mode = "always".into();
+        config.lazy_loading.pin_tools.clear();
+    });
+    let listed = harness
+        .proxy
+        .handle(json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}))
+        .await;
+    let names = listed[0]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        names,
+        vec!["policyproxy_find_tool", "policyproxy_call_tool"]
+    );
+
+    let found = harness
+        .proxy
+        .handle(json!({
+            "jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{"name":"policyproxy_find_tool","arguments":{"query":"echo"}}
+        }))
+        .await;
+    let result = &found[0]["result"];
+    assert_eq!(result["content"][0]["type"], "text");
+    assert!(
+        result["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("echo")
+    );
+    let tools = result["structuredContent"]["tools"].as_array().unwrap();
+    assert!(
+        tools
+            .iter()
+            .any(|tool| tool["name"] == "mock__echo" && tool["inputSchema"].is_object())
+    );
+
+    let called = harness
+        .proxy
+        .handle(json!({
+            "jsonrpc":"2.0","id":3,"method":"tools/call",
+            "params":{"name":"policyproxy_call_tool","arguments":{"server":"mock","tool":"echo","arguments":{}}}
+        }))
+        .await;
+    assert_eq!(called[0]["result"]["content"][0]["text"], "ok");
+
+    // Recursive meta-tool calls through the lazy path are blocked.
+    let recursive = harness
+        .proxy
+        .handle(json!({
+            "jsonrpc":"2.0","id":4,"method":"tools/call",
+            "params":{"name":"policyproxy_call_tool","arguments":{"server":"mock","tool":"policyproxy_find_tool","arguments":{}}}
+        }))
+        .await;
+    assert!(recursive[0].get("error").is_some());
+
+    let audit = audit_events(harness.proxy.audit.path());
+    assert!(audit.iter().any(|event| {
+        event["action"] == "find_tool" && event["overhead_tokens"].as_u64().unwrap_or(0) > 0
+    }));
+}
+
+#[tokio::test]
+async fn taint_on_acquires_labels_before_returning() {
+    let harness = harness(|config| {
+        config.servers.get_mut("mock").unwrap().labels = vec!["local".into(), "egress".into()];
+        config.servers.get_mut("mock").unwrap().taint_on = vec![TaintOnRule {
+            tool: "read_file".into(),
+            pointer: "/path".into(),
+            path_glob: vec!["**/.env*".into(), "**/*.pem".into()],
+            add_labels: vec!["private".into()],
+        }];
+    });
+    let read = call(&harness.proxy, "read_file", json!({"path":"/repo/.env"})).await;
+    assert_eq!(read["result"]["content"][0]["text"], "ok", "{read:?}");
+    assert!(
+        harness
+            .proxy
+            .session
+            .lock()
+            .await
+            .labels
+            .contains("private")
+    );
+    // The next egress call is now denied by the Lethal Trifecta rule.
+    let denied = call(&harness.proxy, "echo", json!({})).await;
+    assert_eq!(denied["error"]["code"], -32001, "{denied:?}");
+    assert!(
+        denied["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("taint")
+    );
+}
+
+#[tokio::test]
+async fn secret_seen_taints_egress_even_without_private_label() {
+    let harness = harness(|config| {
+        config.servers.get_mut("mock").unwrap().labels = vec!["local".into(), "egress".into()];
+        config.dlp.inbound_mode = "taint_only".into();
+    });
+    let leak = call(&harness.proxy, "leak", json!({})).await;
+    assert_eq!(leak["result"]["content"][0]["text"], SECRET);
+    let session = harness.proxy.session.lock().await;
+    assert!(session.secret_seen);
+    assert!(!session.labels.contains("private"));
+    drop(session);
+    let denied = call(&harness.proxy, "echo", json!({})).await;
+    assert_eq!(denied["error"]["code"], -32001, "{denied:?}");
+    assert!(
+        denied["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("taint")
+    );
+}
+
+#[tokio::test]
+async fn read_only_allowlist_and_readonly_hint_are_enforced() {
+    let harness = harness(|config| {
+        let server = config.servers.get_mut("mock").unwrap();
+        server.read_only = true;
+        server.allow_tools = vec!["echo".into()];
+    });
+    assert_eq!(
+        call(&harness.proxy, "echo", json!({})).await["result"]["content"][0]["text"],
+        "ok"
+    );
+    // `read` carries a pinned readOnlyHint=true annotation.
+    assert_eq!(
+        call(&harness.proxy, "read", json!({})).await["result"]["content"][0]["text"],
+        "ok"
+    );
+    let denied = call(&harness.proxy, "write", json!({})).await;
+    assert_eq!(denied["error"]["code"], -32001, "{denied:?}");
+    assert!(
+        denied["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("policy")
+    );
+}
+
+#[tokio::test]
+async fn arg_constraints_and_self_protect_run_on_forwarded_bytes() {
+    let harness = harness(|config| {
+        config.servers.get_mut("mock").unwrap().arg_constraints = vec![ArgConstraint {
+            tool: "echo".into(),
+            pointer: "/sql".into(),
+            deny_regex: r"(?i)\b(drop|delete|truncate)\b".into(),
+        }];
+    });
+    let denied = call(&harness.proxy, "echo", json!({"sql":"DROP TABLE users"})).await;
+    assert_eq!(denied["error"]["code"], -32001, "{denied:?}");
+    assert!(
+        denied["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("constraint")
+    );
+
+    let config_path = harness
+        .proxy
+        .protected_paths
+        .iter()
+        .find(|path| path.ends_with("policy.yaml"))
+        .expect("canonical config path")
+        .clone();
+    let direct = call(&harness.proxy, "echo", json!({"path":config_path})).await;
+    assert_eq!(direct["error"]["code"], -32001, "{direct:?}");
+    assert!(
+        direct["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("self-protect")
+    );
+    // Full-width solidus is NFKC-normalized before matching (tripwire).
+    let homoglyph = config_path.replace('/', "／");
+    let bypass = call(&harness.proxy, "echo", json!({"path":homoglyph})).await;
+    assert_eq!(bypass["error"]["code"], -32001, "{bypass:?}");
+    assert!(
+        bypass["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("self-protect")
+    );
+}
+
+#[tokio::test]
+async fn known_secret_fingerprints_block_direct_and_base64_json_fields() {
+    let harness = harness(|config| {
+        config.dlp.inbound_mode = "taint_only".into();
+        config.dlp.outbound_mode = "redact".into();
+        // Keep the egress rule out of the way; we test the fingerprint gate.
+        config.taint.rules.clear();
+    });
+    let leak = call(&harness.proxy, "leak", json!({})).await;
+    assert_eq!(leak["result"]["content"][0]["text"], SECRET);
+    assert!(
+        !harness
+            .proxy
+            .session
+            .lock()
+            .await
+            .secret_fingerprints
+            .is_empty()
+    );
+    let direct = call(&harness.proxy, "echo", json!({"text":SECRET})).await;
+    assert_eq!(direct["error"]["code"], -32001, "{direct:?}");
+    use base64::Engine;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(SECRET);
+    let encoded_response = call(&harness.proxy, "echo", json!({"data":encoded})).await;
+    assert_eq!(
+        encoded_response["error"]["code"], -32001,
+        "{encoded_response:?}"
+    );
+    assert!(
+        encoded_response["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("previously observed secret")
+    );
+}
+
+#[tokio::test]
+async fn prompts_get_and_resources_read_go_through_outbound_checks() {
+    let harness = harness(|config| {
+        config.dlp.outbound_mode = "block".into();
+        config.servers.get_mut("mock").unwrap().labels = vec!["local".into(), "egress".into()];
+    });
+    let denied_prompt = harness
+        .proxy
+        .handle(json!({
+            "jsonrpc":"2.0","id":20,"method":"prompts/get",
+            "params":{"name":"p","arguments":{"q":SECRET}}
+        }))
+        .await;
+    assert_eq!(
+        denied_prompt[0]["error"]["code"], -32001,
+        "{denied_prompt:?}"
+    );
+    let denied_resource = harness
+        .proxy
+        .handle(json!({
+            "jsonrpc":"2.0","id":21,"method":"resources/read",
+            "params":{"uri":format!("file://x?token={SECRET}")}
+        }))
+        .await;
+    // The URI is not pinned -> denied either way, never forwarded with a secret.
+    assert!(denied_resource[0].get("error").is_some());
+}
+
+#[tokio::test]
+async fn confirm_requires_accept_and_approved_true() {
+    async fn run(approved: Value, elicitation: bool) -> Value {
+        use mcp_policyproxy::config::ToolRef;
+
+        let harness = harness(|config| {
+            config.servers.get_mut("mock").unwrap().labels =
+                vec!["private".into(), "egress".into()];
+            config.taint.rules = vec![TaintRule {
+                when_tainted: vec!["private".into()],
+                on_target: vec!["egress".into()],
+                action: "confirm".into(),
+                exempt_tools: Vec::<ToolRef>::new(),
+            }];
+            config.defaults.call_timeout_ms = 1_000;
+        });
+        let Harness {
+            _dir, mut proxy, ..
+        } = harness;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let client = ClientRpc::new(tx);
+        proxy.client_rpc = Some(Arc::clone(&client));
+        let capabilities = if elicitation {
+            json!({"elicitation":{}})
+        } else {
+            json!({})
+        };
+        let initialize = proxy
+            .handle(json!({
+                "jsonrpc":"2.0","id":1,"method":"initialize",
+                "params":{"protocolVersion":"2025-11-25","capabilities":capabilities}
+            }))
+            .await;
+        assert!(initialize[0].get("result").is_some());
+        proxy.session.lock().await.labels.insert("private".into());
+        let responder = elicitation.then(|| {
+            tokio::spawn(async move {
+                let request = rx.recv().await.expect("elicitation request");
+                let reply = if approved.is_null() {
+                    json!({"jsonrpc":"2.0","id":request["id"],"result":{"action":"accept"}})
+                } else {
+                    json!({"jsonrpc":"2.0","id":request["id"],
+                        "result":{"action":"accept","content":{"approved":approved}}})
+                };
+                assert!(client.dispatch_response(&reply).await);
+            })
+        });
+        let response = proxy
+            .handle(json!({
+                "jsonrpc":"2.0","id":30,"method":"tools/call",
+                "params":{"name":"mock__echo","arguments":{}}
+            }))
+            .await;
+        if let Some(responder) = responder {
+            responder.await.unwrap();
+        }
+        response[0].clone()
+    }
+
+    let allowed = run(json!(true), true).await;
+    assert_eq!(allowed["result"]["content"][0]["text"], "ok", "{allowed:?}");
+    let rejected_false = run(json!(false), true).await;
+    assert_eq!(
+        rejected_false["error"]["code"], -32001,
+        "{rejected_false:?}"
+    );
+    let rejected_missing = run(Value::Null, true).await;
+    assert_eq!(
+        rejected_missing["error"]["code"], -32001,
+        "{rejected_missing:?}"
+    );
+    let rejected_no_capability = run(json!(true), false).await;
+    assert_eq!(
+        rejected_no_capability["error"]["code"], -32001,
+        "{rejected_no_capability:?}"
+    );
+}
+
+// Keep the pure-unit checks that document the DLP/taint contracts.
+#[test]
+fn dlp_unit_contract_multiple_matches_and_localhost_filter() {
+    let dlp = Dlp::new(
+        4096,
+        vec![
+            "aws".into(),
+            "github".into(),
+            "slack_xox".into(),
+            "db_url".into(),
+        ],
+    );
+    let scan = dlp.scan(
+        &json!({"text":"AKIA1234567890ABCDEF AKIA1234567890ABCDEG ghp_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKL xoxb-1234567890-abcdefghijkl"}),
         true,
     );
-    assert_eq!(clean.redactions, 0);
-
-    use base64::Engine;
-    let encoded = base64::engine::general_purpose::STANDARD.encode("AKIA1234567890ABCDEF");
-    let encoded_result = dlp.scan(&json!({"value":encoded}), true);
-    assert_eq!(encoded_result.redactions, 1);
+    assert_eq!(scan.detections, 4);
+    assert_eq!(scan.redactions, 4);
     let db_scan = Dlp::new(4096, vec!["db_url".into()]).scan(
         &json!({"local":"postgres://user:pass@localhost/db","remote":"postgres://user:pass@db.example/db"}),
         true,
     );
     assert_eq!(db_scan.redactions, 1);
     assert_eq!(db_scan.value["local"], "postgres://user:pass@localhost/db");
+}
 
-    let config = TaintConfig {
-        rules: vec![TaintRule {
-            when_tainted: vec!["private".into()],
-            on_target: vec!["egress".into()],
-            action: "deny".into(),
-            exempt_tools: vec![ToolRef {
-                server: "git".into(),
-                tool: "status".into(),
-            }],
-        }],
-    };
-    let session = Session {
-        labels: ["private".to_owned()].into_iter().collect(),
+#[test]
+fn taint_contract_secret_seen_and_default_safe_rule() {
+    let config = mcp_policyproxy::config::TaintConfig::default();
+    let mut session = Session {
+        secret_seen: true,
         ..Session::default()
     };
     assert!(taint::should_deny(
@@ -59,43 +612,17 @@ fn redacts_high_confidence_tokens_and_blocks_tainted_egress() {
         "fetch",
         "send"
     ));
+    session.secret_seen = false;
     assert!(!taint::should_deny(
         &config,
         &session,
         &["egress".into()],
-        "git",
-        "status"
-    ));
-
-    let confirm_config = TaintConfig {
-        rules: vec![TaintRule {
-            when_tainted: vec!["private".into()],
-            on_target: vec!["egress".into()],
-            action: "confirm".into(),
-            exempt_tools: Vec::new(),
-        }],
-    };
-    assert!(taint::should_deny(
-        &confirm_config,
-        &session,
-        &["egress".into()],
         "fetch",
         "send"
     ));
-    let mut elicitation_session = session;
-    elicitation_session.elicitation_supported = true;
-    assert!(!taint::should_deny(
-        &confirm_config,
-        &elicitation_session,
-        &["egress".into()],
-        "fetch",
-        "send"
-    ));
-    assert!(taint::should_confirm(
-        &confirm_config,
-        &elicitation_session,
-        &["egress".into()],
-        "fetch",
-        "send"
-    ));
+    let mut fingerprints = HashSet::new();
+    let dlp = Dlp::new(4096, vec!["aws".into()]);
+    let scan = dlp.scan(&json!({"text":SECRET}), false);
+    fingerprints.extend(scan.fingerprints);
+    assert!(dlp.contains_known_fingerprint(&json!({"data":SECRET}), &fingerprints));
 }

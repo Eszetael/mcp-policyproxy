@@ -4,7 +4,14 @@ use crate::{
     transport::stdio::{self, sanitize_stdout_line},
 };
 use serde_json::Value;
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{
     io::{AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout},
@@ -37,12 +44,18 @@ pub struct UpstreamManager {
     http: Mutex<HashMap<String, Arc<Mutex<HttpTransport>>>>,
     http_protocol: Mutex<HashMap<String, String>>,
     http_breakers: Mutex<HashMap<String, crate::bridge::CircuitBreaker>>,
+    stdio_breakers: Mutex<HashMap<String, crate::bridge::CircuitBreaker>>,
     server_instructions: Mutex<HashMap<String, Value>>,
     notifications: Mutex<Vec<(String, Value)>>,
+    /// Monotonic internal JSON-RPC id counter. Client-visible ids are never
+    /// placed on the wire, which prevents id collisions with server->client
+    /// requests and makes response matching unambiguous.
+    next_id: AtomicU64,
     list_timeout: Duration,
     call_timeout: Duration,
     breaker_failures: usize,
     breaker_cooldown: Duration,
+    max_frame_bytes: usize,
 }
 
 impl Default for UpstreamManager {
@@ -77,13 +90,20 @@ impl UpstreamManager {
             http: Mutex::new(HashMap::new()),
             http_protocol: Mutex::new(HashMap::new()),
             http_breakers: Mutex::new(HashMap::new()),
+            stdio_breakers: Mutex::new(HashMap::new()),
             server_instructions: Mutex::new(HashMap::new()),
             notifications: Mutex::new(Vec::new()),
+            next_id: AtomicU64::new(1),
             list_timeout,
             call_timeout,
             breaker_failures: breaker_failures.max(1),
             breaker_cooldown,
+            max_frame_bytes: stdio::MAX_FRAME_BYTES,
         }
+    }
+
+    pub fn set_max_frame_bytes(&mut self, max_frame_bytes: usize) {
+        self.max_frame_bytes = max_frame_bytes.max(1);
     }
 
     pub async fn take_notifications(&self) -> Vec<(String, Value)> {
@@ -98,8 +118,8 @@ impl UpstreamManager {
             "jsonrpc":"2.0","id":id,
             "error":{"code":code,"message":message}
         });
-        let processes = self.stdio.lock().await;
-        if let Some(process) = processes.get(server) {
+        let process = self.stdio.lock().await.get(server).cloned();
+        if let Some(process) = process {
             let mut process = process.lock().await;
             if let Ok(mut bytes) = serde_json::to_vec(&response) {
                 bytes.push(b'\n');
@@ -126,6 +146,10 @@ impl UpstreamManager {
         self.server_instructions.lock().await.get(server).cloned()
     }
 
+    fn internal_id(&self) -> Value {
+        Value::from(self.next_id.fetch_add(1, Ordering::Relaxed))
+    }
+
     pub async fn call(
         &self,
         server: &str,
@@ -140,25 +164,94 @@ impl UpstreamManager {
         if config.transport != "stdio" {
             return Err("unsupported upstream transport".into());
         }
-        let connection = {
-            let mut processes = self.stdio.lock().await;
-            if let Some(process) = processes.get(server) {
-                Arc::clone(process)
-            } else {
-                let process = Self::spawn(server, config).await?;
-                self.server_instructions.lock().await.insert(
-                    server.to_owned(),
-                    process
-                        .initialize_result
-                        .get("instructions")
-                        .cloned()
-                        .unwrap_or(Value::Null),
-                );
-                let process = Arc::new(Mutex::new(process));
-                processes.insert(server.to_owned(), Arc::clone(&process));
-                process
+        let permitted = {
+            let mut breakers = self.stdio_breakers.lock().await;
+            breakers
+                .entry(server.to_owned())
+                .or_insert_with(|| {
+                    crate::bridge::CircuitBreaker::new(self.breaker_failures, self.breaker_cooldown)
+                })
+                .permit()
+        };
+        if !permitted {
+            return Err("stdio circuit breaker is open".into());
+        }
+        let timeout = if method == "tools/call" {
+            self.call_timeout
+        } else {
+            self.list_timeout
+        };
+        let outcome =
+            tokio::time::timeout(timeout, self.call_stdio(server, config, method, params, id))
+                .await;
+        let result = match outcome {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(error)) => {
+                // A crashed or closed child must be evicted so the next call
+                // can respawn it instead of being permanently stuck.
+                self.evict_stdio(server).await;
+                Err(error)
+            }
+            Err(_) => {
+                self.evict_stdio(server).await;
+                Err(format!("upstream {server} timed out after {timeout:?}"))
             }
         };
+        let mut breakers = self.stdio_breakers.lock().await;
+        let breaker = breakers.entry(server.to_owned()).or_insert_with(|| {
+            crate::bridge::CircuitBreaker::new(self.breaker_failures, self.breaker_cooldown)
+        });
+        match &result {
+            Ok(_) => breaker.success(),
+            Err(_) => breaker.transport_failure(),
+        }
+        result
+    }
+
+    async fn evict_stdio(&self, server: &str) {
+        // Dropping the process kills (and reaps) it on a background drop of
+        // the Arc once any in-flight reference is gone.
+        let process = self.stdio.lock().await.remove(server);
+        if let Some(process) = process {
+            let mut process = process.lock().await;
+            terminate(&mut process).await;
+        }
+    }
+
+    async fn call_stdio(
+        &self,
+        server: &str,
+        config: &ServerConfig,
+        method: &str,
+        params: Value,
+        id: Value,
+    ) -> Result<Value, String> {
+        let connection = {
+            let existing = self.stdio.lock().await.get(server).cloned();
+            match existing {
+                Some(process) => process,
+                None => {
+                    let process = self.spawn(server, config).await?;
+                    self.server_instructions.lock().await.insert(
+                        server.to_owned(),
+                        process
+                            .initialize_result
+                            .get("instructions")
+                            .cloned()
+                            .unwrap_or(Value::Null),
+                    );
+                    let process = Arc::new(Mutex::new(process));
+                    self.stdio
+                        .lock()
+                        .await
+                        .insert(server.to_owned(), Arc::clone(&process));
+                    process
+                }
+            }
+        };
+        let internal_id = self.internal_id();
+        let request =
+            serde_json::json!({"jsonrpc":"2.0","id":internal_id,"method":method,"params":params});
         let mut process = connection.lock().await;
         if process
             .child
@@ -168,7 +261,6 @@ impl UpstreamManager {
         {
             return Err(format!("upstream {server} exited"));
         }
-        let request = serde_json::json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
         let mut bytes = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
         bytes.push(b'\n');
         process
@@ -179,26 +271,54 @@ impl UpstreamManager {
         process.stdin.flush().await.map_err(|e| e.to_string())?;
         loop {
             let Some(line) =
-                stdio::read_bounded_line(&mut process.stdout, stdio::MAX_FRAME_BYTES).await?
+                stdio::read_bounded_line(&mut process.stdout, self.max_frame_bytes).await?
             else {
                 return Err(format!("upstream {server} closed stdout"));
             };
             match sanitize_stdout_line(server, &line) {
-                Some(response) if response.get("id") == Some(&request["id"]) => {
+                Some(response)
+                    if response.get("id") == Some(&internal_id)
+                        && response.get("method").is_none()
+                        && (response.get("result").is_some()
+                            || response.get("error").is_some()) =>
+                {
+                    let mut response = response;
+                    response["id"] = id;
                     return Ok(response);
                 }
                 Some(message) if message.get("method").is_some() => {
-                    self.notifications
-                        .lock()
-                        .await
-                        .push((server.to_owned(), message));
+                    if let Some(request_id) = message.get("id") {
+                        // Server->client request: deny INLINE in the read
+                        // loop. Waiting for the response to bubble up through
+                        // the proxy would deadlock the single-threaded call
+                        // path (we hold the process lock).
+                        let method = message.get("method").and_then(Value::as_str);
+                        tracing::warn!(server, method, "server-to-client request denied inline");
+                        let denial = serde_json::json!({
+                            "jsonrpc":"2.0","id":request_id,
+                            "error":{"code":-32601,"message":"server-to-client request denied"}
+                        });
+                        if let Ok(mut denial) = serde_json::to_vec(&denial) {
+                            denial.push(b'\n');
+                            let _ = tokio::time::timeout(Duration::from_millis(250), async {
+                                let _ = process.stdin.write_all(&denial).await;
+                                let _ = process.stdin.flush().await;
+                            })
+                            .await;
+                        }
+                    } else {
+                        self.notifications
+                            .lock()
+                            .await
+                            .push((server.to_owned(), message));
+                    }
                 }
                 _ => {}
             }
         }
     }
 
-    async fn spawn(server: &str, config: &ServerConfig) -> Result<StdioProcess, String> {
+    async fn spawn(&self, server: &str, config: &ServerConfig) -> Result<StdioProcess, String> {
         let (program, args) = config
             .cmd
             .split_first()
@@ -209,6 +329,16 @@ impl UpstreamManager {
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
+        // Never inherit the IDE/proxy environment (`ANTHROPIC_API_KEY`, cloud
+        // creds, ...). Only an explicit safe allowlist plus configured env
+        // reaches the child.
+        command.env_clear();
+        for (key, value) in std::env::vars_os() {
+            let name = key.to_string_lossy();
+            if safe_env_key(&name) {
+                command.env(&key, &value);
+            }
+        }
         let env_file = config
             .env_file
             .as_ref()
@@ -247,42 +377,22 @@ impl UpstreamManager {
             stdout: BufReader::new(stdout),
             initialize_result: Value::Null,
         };
-        let initialize = serde_json::json!({
-            "jsonrpc":"2.0","id":"mcp-policyproxy-init","method":"initialize",
-            "params":{"protocolVersion":crate::bridge::PROTOCOL_2025,"capabilities":{},"clientInfo":{"name":"mcp-policyproxy","version":env!("CARGO_PKG_VERSION")}}
-        });
-        let mut bytes = serde_json::to_vec(&initialize).map_err(|e| e.to_string())?;
-        bytes.push(b'\n');
-        process
-            .stdin
-            .write_all(&bytes)
-            .await
-            .map_err(|e| e.to_string())?;
-        process.stdin.flush().await.map_err(|e| e.to_string())?;
-        loop {
-            let Some(line) =
-                stdio::read_bounded_line(&mut process.stdout, stdio::MAX_FRAME_BYTES).await?
-            else {
-                return Err(format!("upstream {server} closed during initialize"));
-            };
-            if let Some(response) = sanitize_stdout_line(server, &line)
-                && response.get("id") == Some(&initialize["id"])
-            {
-                if response.get("error").is_some() {
-                    return Err(format!("upstream {server} rejected initialize"));
-                }
-                process.initialize_result = response.get("result").cloned().unwrap_or(Value::Null);
-                break;
+        let outcome = tokio::time::timeout(
+            self.list_timeout,
+            handshake(&mut process, server, self.max_frame_bytes),
+        )
+        .await;
+        match outcome {
+            Ok(Ok(())) => Ok(process),
+            Ok(Err(error)) => {
+                terminate(&mut process).await;
+                Err(error)
+            }
+            Err(_) => {
+                terminate(&mut process).await;
+                Err(format!("upstream {server} timed out during initialize"))
             }
         }
-        let notification = b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n";
-        process
-            .stdin
-            .write_all(notification)
-            .await
-            .map_err(|e| e.to_string())?;
-        process.stdin.flush().await.map_err(|e| e.to_string())?;
-        Ok(process)
     }
 
     async fn call_http(
@@ -344,17 +454,22 @@ impl UpstreamManager {
                         .map_err(|e| format!("invalid HTTP header value: {e}"))?;
                     headers.insert(name, value);
                 }
-                let transport = Arc::new(Mutex::new(HttpTransport::new(url, headers)?));
+                let transport = Arc::new(Mutex::new(HttpTransport::with_limit(
+                    url,
+                    headers,
+                    self.max_frame_bytes,
+                )?));
                 transports.insert(server.to_owned(), Arc::clone(&transport));
                 transport
             }
         };
 
-        let protocol = {
-            let mut protocols = self.http_protocol.lock().await;
-            if let Some(protocol) = protocols.get(server) {
-                protocol.clone()
-            } else {
+        // Never hold the protocol-map lock across network I/O: discovery can
+        // take up to `list_timeout` and would serialize every server.
+        let cached = self.http_protocol.lock().await.get(server).cloned();
+        let protocol = match cached {
+            Some(protocol) => protocol,
+            None => {
                 let mut client = transport.lock().await;
                 let explicit_2026 = config.protocol == crate::bridge::PROTOCOL_2026;
                 let selected = if explicit_2026 {
@@ -373,21 +488,34 @@ impl UpstreamManager {
                         "params":{"protocolVersion":crate::bridge::PROTOCOL_2025,"capabilities":{},"clientInfo":{"name":"mcp-policyproxy","version":env!("CARGO_PKG_VERSION")}}
                     });
                     match client.post(&initialize, self.list_timeout).await {
-                        Ok(messages) if messages.iter().any(|m| m.get("result").is_some()) => {
-                            let result =
-                                messages.iter().find(|m| m.get("result").is_some()).unwrap();
-                            self.server_instructions.lock().await.insert(
-                                server.to_owned(),
-                                result["result"]
-                                    .get("instructions")
-                                    .cloned()
-                                    .unwrap_or(Value::Null),
-                            );
-                            let initialized = serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"});
-                            let _ = client.post(&initialized, self.list_timeout).await;
-                            crate::bridge::PROTOCOL_2025.to_owned()
+                        Ok(messages) => {
+                            if let Some(result) =
+                                messages.iter().find(|m| m.get("result").is_some())
+                            {
+                                self.server_instructions.lock().await.insert(
+                                    server.to_owned(),
+                                    result["result"]
+                                        .get("instructions")
+                                        .cloned()
+                                        .unwrap_or(Value::Null),
+                                );
+                                let initialized = serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"});
+                                let _ = client.post(&initialized, self.list_timeout).await;
+                                crate::bridge::PROTOCOL_2025.to_owned()
+                            } else {
+                                let discovery =
+                                    discover_2026(&mut client, self.list_timeout).await?;
+                                self.server_instructions.lock().await.insert(
+                                    server.to_owned(),
+                                    discovery
+                                        .get("instructions")
+                                        .cloned()
+                                        .unwrap_or(Value::Null),
+                                );
+                                crate::bridge::PROTOCOL_2026.to_owned()
+                            }
                         }
-                        Ok(_) | Err(_) => {
+                        Err(_) => {
                             let discovery = discover_2026(&mut client, self.list_timeout).await?;
                             self.server_instructions.lock().await.insert(
                                 server.to_owned(),
@@ -400,7 +528,11 @@ impl UpstreamManager {
                         }
                     }
                 };
-                protocols.insert(server.to_owned(), selected.clone());
+                drop(client);
+                self.http_protocol
+                    .lock()
+                    .await
+                    .insert(server.to_owned(), selected.clone());
                 selected
             }
         };
@@ -418,8 +550,9 @@ impl UpstreamManager {
                 meta["protocolVersion"] = Value::String(crate::bridge::PROTOCOL_2026.into());
             }
         }
+        let internal_id = self.internal_id();
         let mut message =
-            serde_json::json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+            serde_json::json!({"jsonrpc":"2.0","id":internal_id,"method":method,"params":params});
         let mut extra_headers = reqwest::header::HeaderMap::new();
         if protocol == crate::bridge::PROTOCOL_2026 {
             extra_headers.insert(
@@ -468,6 +601,7 @@ impl UpstreamManager {
         } else {
             self.list_timeout
         };
+        let expected_id = message["id"].clone();
         let result = transport
             .lock()
             .await
@@ -476,9 +610,11 @@ impl UpstreamManager {
             .map(|messages| {
                 let mut response = None;
                 let mut notifications = Vec::new();
-                let expected_id = message.get("id");
                 for message in messages {
-                    if message.get("id") == expected_id {
+                    let is_response = message.get("id") == Some(&expected_id)
+                        && message.get("method").is_none()
+                        && (message.get("result").is_some() || message.get("error").is_some());
+                    if is_response {
                         response = Some(message);
                     } else if message.get("method").is_some() {
                         notifications.push(message);
@@ -494,8 +630,73 @@ impl UpstreamManager {
                     .map(|message| (server.to_owned(), message)),
             );
         }
-        response.ok_or_else(|| "HTTP upstream returned no matching JSON-RPC response".to_owned())
+        let mut response = response
+            .ok_or_else(|| "HTTP upstream returned no matching JSON-RPC response".to_owned())?;
+        response["id"] = id;
+        Ok(response)
     }
+}
+
+fn safe_env_key(name: &str) -> bool {
+    matches!(name, "PATH" | "HOME" | "USER" | "LANG" | "TMPDIR" | "TERM") || name.starts_with("LC_")
+}
+
+async fn handshake(
+    process: &mut StdioProcess,
+    server: &str,
+    max_frame_bytes: usize,
+) -> Result<(), String> {
+    let initialize = serde_json::json!({
+        "jsonrpc":"2.0","id":"mcp-policyproxy-init","method":"initialize",
+        "params":{"protocolVersion":crate::bridge::PROTOCOL_2025,"capabilities":{},"clientInfo":{"name":"mcp-policyproxy","version":env!("CARGO_PKG_VERSION")}}
+    });
+    let mut bytes = serde_json::to_vec(&initialize).map_err(|e| e.to_string())?;
+    bytes.push(b'\n');
+    process
+        .stdin
+        .write_all(&bytes)
+        .await
+        .map_err(|e| e.to_string())?;
+    process.stdin.flush().await.map_err(|e| e.to_string())?;
+    loop {
+        let Some(line) = stdio::read_bounded_line(&mut process.stdout, max_frame_bytes).await?
+        else {
+            return Err(format!("upstream {server} closed during initialize"));
+        };
+        if let Some(response) = sanitize_stdout_line(server, &line) {
+            if response.get("id") == Some(&initialize["id"]) && response.get("method").is_none() {
+                if response.get("error").is_some() {
+                    return Err(format!("upstream {server} rejected initialize"));
+                }
+                process.initialize_result = response.get("result").cloned().unwrap_or(Value::Null);
+                break;
+            }
+            if let Some(request_id) = response.get("id")
+                && response.get("method").is_some()
+            {
+                let denial = serde_json::json!({
+                    "jsonrpc":"2.0","id":request_id,
+                    "error":{"code":-32601,"message":"server-to-client request denied"}
+                });
+                if let Ok(mut denial) = serde_json::to_vec(&denial) {
+                    denial.push(b'\n');
+                    let _ = tokio::time::timeout(Duration::from_millis(250), async {
+                        let _ = process.stdin.write_all(&denial).await;
+                        let _ = process.stdin.flush().await;
+                    })
+                    .await;
+                }
+            }
+        }
+    }
+    let notification = b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n";
+    process
+        .stdin
+        .write_all(notification)
+        .await
+        .map_err(|e| e.to_string())?;
+    process.stdin.flush().await.map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 async fn terminate(process: &mut StdioProcess) {

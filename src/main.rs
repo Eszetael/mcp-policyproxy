@@ -56,6 +56,21 @@ enum Command {
         #[arg(long)]
         unwrap: bool,
     },
+    /// Restore a previously wrapped IDE JSON config (alias for `wrap --unwrap`).
+    Unwrap {
+        #[arg(
+            long,
+            required_unless_present_any = ["cursor", "claude_code", "claude_desktop"],
+            conflicts_with_all = ["cursor", "claude_code", "claude_desktop"]
+        )]
+        file: Option<PathBuf>,
+        #[arg(long, conflicts_with_all = ["file", "claude_code", "claude_desktop"])]
+        cursor: bool,
+        #[arg(long, conflicts_with_all = ["file", "cursor", "claude_desktop"])]
+        claude_code: bool,
+        #[arg(long, conflicts_with_all = ["file", "cursor", "claude_code"])]
+        claude_desktop: bool,
+    },
     /// Create a lockfile from the currently reachable tool catalog.
     Lock {
         #[command(subcommand)]
@@ -126,6 +141,16 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
         Command::Lock {
             command: LockCommand::Init { config },
         } => lock_init(config).await,
+        Command::Unwrap {
+            file,
+            cursor,
+            claude_code,
+            claude_desktop,
+        } => {
+            let file = wrap::resolve_client_path(file, cursor, claude_code, claude_desktop)?;
+            wrap::unwrap(&file)?;
+            Ok(())
+        }
         Command::Stats { audit } => {
             let stats = AuditLog::new(audit).stats()?;
             println!("Total calls: {}", stats.total_calls);
@@ -160,9 +185,12 @@ async fn run_proxy(config_path: PathBuf) -> Result<(), String> {
     let client_rpc = mcp_policyproxy::client::ClientRpc::new(outgoing_tx.clone());
     proxy.client_rpc = Some(client_rpc.clone());
     let (incoming_tx, mut incoming_rx) = mpsc::channel::<Value>(32);
-
     let input_rpc = client_rpc.clone();
     let input_tx = incoming_tx.clone();
+    // Keep no extra sender alive: when stdin reaches EOF the input task drops
+    // its clone and the main loop must observe the closed channel and exit.
+    drop(incoming_tx);
+    let error_tx = outgoing_tx.clone();
     let max_frame_bytes = proxy.config.defaults.max_frame_bytes;
     let input_task = tokio::spawn(async move {
         let mut input = BufReader::new(tokio::io::stdin());
@@ -176,13 +204,15 @@ async fn run_proxy(config_path: PathBuf) -> Result<(), String> {
                 Ok(Some(line)) => line,
                 Ok(None) => break,
                 Err(_) => {
-                    if input_tx
+                    // Frame-cap/parse errors are protocol replies to the
+                    // client: send them straight to the outgoing writer so
+                    // they are not re-validated as client requests.
+                    if error_tx
                         .send(protocol::error_response(
                             Value::Null,
                             -32700,
                             "frame exceeds configured limit",
                         ))
-                        .await
                         .is_err()
                     {
                         break;
@@ -193,9 +223,8 @@ async fn run_proxy(config_path: PathBuf) -> Result<(), String> {
             let message: Value = match serde_json::from_slice(&line) {
                 Ok(value) => value,
                 Err(_) => {
-                    if input_tx
+                    if error_tx
                         .send(protocol::error_response(Value::Null, -32700, "parse error"))
-                        .await
                         .is_err()
                     {
                         break;
@@ -221,9 +250,23 @@ async fn run_proxy(config_path: PathBuf) -> Result<(), String> {
         }
     });
 
-    while let Some(message) = incoming_rx.recv().await {
-        for response in proxy.handle(message).await {
-            if outgoing_tx.send(response).is_err() {
+    let mut terminated = false;
+    let mut termination = termination_stream();
+    loop {
+        tokio::select! {
+            message = incoming_rx.recv() => {
+                let Some(message) = message else {
+                    break;
+                };
+                for response in proxy.handle(message).await {
+                    if outgoing_tx.send(response).is_err() {
+                        break;
+                    }
+                }
+            }
+            _ = termination_signal(&mut termination) => {
+                tracing::info!("termination signal received; shutting down upstreams");
+                terminated = true;
                 break;
             }
         }
@@ -232,10 +275,54 @@ async fn run_proxy(config_path: PathBuf) -> Result<(), String> {
     // no zombie (or orphaned grandchild) processes are left behind.
     proxy.upstreams.shutdown().await;
     drop(proxy);
+    drop(client_rpc);
     drop(outgoing_tx);
+    // On a termination signal the stdin task may still be blocked reading;
+    // abort it so shutdown never hangs. On clean EOF it has already finished.
+    input_task.abort();
     let _ = input_task.await;
     let _ = writer_task.await;
+    if terminated {
+        // A signal can arrive while the blocking stdin reader is still open.
+        // Tokio's runtime drop waits for that blocking read forever, so exit
+        // explicitly after every upstream child has been killed and reaped.
+        std::process::exit(0);
+    }
     Ok(())
+}
+
+#[cfg(unix)]
+type TermStream = Option<tokio::signal::unix::Signal>;
+#[cfg(not(unix))]
+type TermStream = ();
+
+#[cfg(unix)]
+fn termination_stream() -> TermStream {
+    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok()
+}
+
+#[cfg(not(unix))]
+fn termination_stream() -> TermStream {}
+
+/// Register the SIGTERM/SIGINT stream ONCE (before the main loop) so no
+/// signal can be lost in the gap between handler invocations.
+async fn termination_signal(stream: &mut TermStream) {
+    #[cfg(unix)]
+    match stream {
+        Some(sigterm) => {
+            tokio::select! {
+                _ = sigterm.recv() => {}
+                _ = tokio::signal::ctrl_c() => {}
+            }
+        }
+        None => {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 async fn write_json_line<W: tokio::io::AsyncWrite + Unpin>(
@@ -320,6 +407,7 @@ async fn lock_init(config_path: PathBuf) -> Result<(), String> {
         }
     }
     lockfile.write(&lock_path)?;
+    upstreams.shutdown().await;
     config.lockfile.path = lock_path;
     eprintln!(
         "lockfile initialized with {} pinned tools",

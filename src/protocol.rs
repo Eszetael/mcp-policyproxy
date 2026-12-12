@@ -10,7 +10,7 @@ pub fn exposed_name(server: &str, tool: &str) -> String {
 
 pub fn split_exposed_name(name: &str) -> Option<(&str, &str)> {
     let (server, tool) = name.split_once("__")?;
-    if crate::config::valid_identifier(server) && valid_tool_name(tool) {
+    if crate::config::valid_server_id(server) && valid_tool_name(tool) {
         Some((server, tool))
     } else {
         None

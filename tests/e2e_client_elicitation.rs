@@ -204,7 +204,7 @@ async fn elicitation_accepts_declines_cancels_and_times_out() {
 async fn confirm_uses_elicitation_and_denies_without_capability() {
     let dir = tempfile::tempdir().unwrap();
 
-    // Accept -> the tool call proceeds.
+    // Accept with approved=true -> the tool call proceeds.
     let (proxy, client, mut rx) = self::proxy(dir.path(), 1_000);
     initialize(&proxy, true).await;
     let responder = tokio::spawn(async move {
@@ -219,13 +219,55 @@ async fn confirm_uses_elicitation_and_denies_without_capability() {
         assert!(
             client
                 .dispatch_response(&json!({
-                    "jsonrpc":"2.0","id":request["id"],"result":{"action":"accept"}
+                    "jsonrpc":"2.0","id":request["id"],
+                    "result":{"action":"accept","content":{"approved":true}}
                 }))
                 .await
         );
     });
     let response = call_danger(&proxy).await;
     assert_eq!(response["result"]["content"][0]["text"], "called");
+    responder.await.unwrap();
+
+    // Accept with approved=false (user unticks the box) -> denied.
+    let (proxy, client, mut rx) = self::proxy(dir.path(), 1_000);
+    initialize(&proxy, true).await;
+    let responder = tokio::spawn(async move {
+        let request = rx.recv().await.expect("elicitation request");
+        assert!(
+            client
+                .dispatch_response(&json!({
+                    "jsonrpc":"2.0","id":request["id"],
+                    "result":{"action":"accept","content":{"approved":false}}
+                }))
+                .await
+        );
+    });
+    let response = call_danger(&proxy).await;
+    assert_eq!(response["error"]["code"], -32001);
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("confirmation denied")
+    );
+    responder.await.unwrap();
+
+    // Accept without the approved flag -> denied (fail-closed).
+    let (proxy, client, mut rx) = self::proxy(dir.path(), 1_000);
+    initialize(&proxy, true).await;
+    let responder = tokio::spawn(async move {
+        let request = rx.recv().await.expect("elicitation request");
+        assert!(
+            client
+                .dispatch_response(&json!({
+                    "jsonrpc":"2.0","id":request["id"],"result":{"action":"accept"}
+                }))
+                .await
+        );
+    });
+    let response = call_danger(&proxy).await;
+    assert_eq!(response["error"]["code"], -32001);
     responder.await.unwrap();
 
     // Decline -> the tool call is denied.

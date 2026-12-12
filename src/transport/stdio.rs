@@ -74,6 +74,16 @@ pub async fn write_frame(stdin: &mut ChildStdin, message: &Value) -> Result<(), 
 }
 
 pub fn sanitize_stdout_line(server: &str, line: &[u8]) -> Option<Value> {
+    if crate::lockfile::validate_upstream_json(line).is_err() {
+        let digest = format!("{:x}", sha2::Sha256::digest(line));
+        tracing::warn!(
+            server,
+            bytes = line.len(),
+            digest,
+            "[child-stdout-junk:non-ijson]"
+        );
+        return None;
+    }
     let parsed = serde_json::from_slice::<Value>(line).ok();
     match parsed {
         Some(value) if crate::protocol::validate_rpc(&value).is_ok() => Some(value),
@@ -86,7 +96,9 @@ pub fn sanitize_stdout_line(server: &str, line: &[u8]) -> Option<Value> {
 }
 
 pub fn process_group(command: &mut tokio::process::Command) {
-    command.process_group(0).kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
+    command.kill_on_drop(true);
 }
 
 pub async fn drain_stderr<R: AsyncRead + Unpin + Send + 'static>(server: String, reader: R) {

@@ -8,12 +8,24 @@ pub struct HttpTransport {
     url: String,
     headers: reqwest::header::HeaderMap,
     session_id: Option<String>,
+    max_frame_bytes: usize,
 }
 
 impl HttpTransport {
     pub fn new(url: String, headers: reqwest::header::HeaderMap) -> Result<Self, String> {
+        Self::with_limit(url, headers, crate::transport::stdio::MAX_FRAME_BYTES)
+    }
+
+    pub fn with_limit(
+        url: String,
+        headers: reqwest::header::HeaderMap,
+        max_frame_bytes: usize,
+    ) -> Result<Self, String> {
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(5))
+            // Never follow redirects: a redirected POST would replay the
+            // configured Authorization header to an attacker-controlled host.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| e.to_string())?;
         Ok(Self {
@@ -21,6 +33,7 @@ impl HttpTransport {
             url,
             headers,
             session_id: None,
+            max_frame_bytes: max_frame_bytes.max(1),
         })
     }
 
@@ -49,7 +62,13 @@ impl HttpTransport {
             .headers(headers)
             .json(message)
             .timeout(timeout)
-            .header("MCP-Protocol-Version", protocol_version);
+            .header("MCP-Protocol-Version", protocol_version)
+            // Streamable HTTP requires the client to accept both JSON and
+            // SSE responses.
+            .header(
+                reqwest::header::ACCEPT,
+                "application/json, text/event-stream",
+            );
         if let Some(id) = &self.session_id {
             request = request.header("Mcp-Session-Id", id);
         }
@@ -84,37 +103,90 @@ impl HttpTransport {
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.starts_with("text/event-stream"));
         if is_sse {
-            let mut stream = response.bytes_stream();
-            let mut buffer = String::new();
-            let mut total_bytes = 0usize;
-            let mut messages = Vec::new();
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk.map_err(|e| e.to_string())?;
-                total_bytes = total_bytes.saturating_add(chunk.len());
-                if total_bytes > crate::transport::stdio::MAX_FRAME_BYTES {
-                    return Err("SSE response exceeds 16 MiB".into());
-                }
-                buffer.push_str(&String::from_utf8_lossy(&chunk));
-                buffer = buffer.replace("\r\n", "\n");
-                while let Some(end) = buffer.find("\n\n") {
-                    let event = buffer.drain(..end + 2).collect::<String>();
-                    messages.extend(crate::bridge::parse_sse(&event));
-                    if expected_id.is_some_and(|id| {
-                        messages.iter().any(|message| message.get("id") == Some(id))
-                    }) {
-                        return Ok(messages);
-                    }
-                }
-            }
-            if !buffer.trim().is_empty() {
-                messages.extend(crate::bridge::parse_sse(&buffer));
-            }
-            Ok(messages)
+            self.consume_sse(response, expected_id).await
         } else {
-            let body = response.text().await.map_err(|e| e.to_string())?;
-            serde_json::from_str::<Value>(&body)
-                .map(|v| vec![v])
-                .map_err(|e| e.to_string())
+            self.consume_json(response).await
         }
     }
+
+    async fn consume_json(&mut self, response: Response) -> Result<Vec<Value>, String> {
+        let mut stream = response.bytes_stream();
+        let mut body = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| e.to_string())?;
+            if body.len().saturating_add(chunk.len()) > self.max_frame_bytes {
+                return Err(format!(
+                    "HTTP response exceeds {} byte frame limit",
+                    self.max_frame_bytes
+                ));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        crate::lockfile::validate_upstream_json(&body)?;
+        let text = String::from_utf8(body).map_err(|e| e.to_string())?;
+        serde_json::from_str::<Value>(&text)
+            .map(|v| vec![v])
+            .map_err(|e| e.to_string())
+    }
+
+    async fn consume_sse(
+        &mut self,
+        response: Response,
+        expected_id: Option<&Value>,
+    ) -> Result<Vec<Value>, String> {
+        let mut stream = response.bytes_stream();
+        // Buffer raw bytes and decode UTF-8 only per complete SSE event so a
+        // multi-byte character split across TCP chunks is never corrupted.
+        let mut buffer: Vec<u8> = Vec::new();
+        let mut total_bytes = 0usize;
+        let mut messages = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| e.to_string())?;
+            total_bytes = total_bytes.saturating_add(chunk.len());
+            if total_bytes > self.max_frame_bytes {
+                return Err(format!(
+                    "SSE response exceeds {} byte frame limit",
+                    self.max_frame_bytes
+                ));
+            }
+            buffer.extend_from_slice(&chunk);
+            while let Some((event_end, separator_len)) = find_event_boundary(&buffer) {
+                let event = buffer
+                    .drain(..event_end + separator_len)
+                    .collect::<Vec<u8>>();
+                let text = String::from_utf8(event).map_err(|e| e.to_string())?;
+                messages.extend(crate::bridge::parse_sse(&text));
+                if expected_id
+                    .is_some_and(|id| messages.iter().any(|message| message.get("id") == Some(id)))
+                {
+                    return Ok(messages);
+                }
+            }
+        }
+        if !buffer.iter().all(u8::is_ascii_whitespace) {
+            let text = String::from_utf8(buffer).map_err(|e| e.to_string())?;
+            messages.extend(crate::bridge::parse_sse(&text));
+        }
+        Ok(messages)
+    }
+}
+
+/// Locate the first SSE event boundary in the raw byte buffer. Returns the
+/// byte index where the event body ends and the separator length.
+fn find_event_boundary(buffer: &[u8]) -> Option<(usize, usize)> {
+    let mut index = 0usize;
+    while index < buffer.len() {
+        if buffer[index] == b'\n' && buffer.get(index + 1) == Some(&b'\n') {
+            return Some((index, 2));
+        }
+        if buffer[index] == b'\r'
+            && buffer.get(index + 1) == Some(&b'\n')
+            && buffer.get(index + 2) == Some(&b'\r')
+            && buffer.get(index + 3) == Some(&b'\n')
+        {
+            return Some((index, 4));
+        }
+        index += 1;
+    }
+    None
 }

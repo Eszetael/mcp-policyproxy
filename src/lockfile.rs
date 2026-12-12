@@ -120,7 +120,20 @@ pub fn hash_value(value: &Value) -> Result<String, String> {
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
-fn has_duplicate_keys(bytes: &[u8]) -> bool {
+/// Reject upstream payloads that violate the fail-closed JSON contract:
+/// duplicate object keys (parser differentials) and non-I-JSON numbers whose
+/// magnitude exceeds 2^53 (silent precision loss before hashing).
+pub fn validate_upstream_json(bytes: &[u8]) -> Result<(), String> {
+    if has_duplicate_keys(bytes) {
+        return Err("duplicate JSON keys in upstream payload".into());
+    }
+    if has_non_ijson_number(bytes) {
+        return Err("non-I-JSON number in upstream payload".into());
+    }
+    Ok(())
+}
+
+pub fn has_duplicate_keys(bytes: &[u8]) -> bool {
     // serde_json keeps the last duplicate by default, so track key sets per object.
     let Ok(text) = std::str::from_utf8(bytes) else {
         return true;
@@ -182,10 +195,85 @@ fn has_duplicate_keys(bytes: &[u8]) -> bool {
     false
 }
 
+fn has_non_ijson_number(bytes: &[u8]) -> bool {
+    const MAX_IJSON_INTEGER: u64 = 9_007_199_254_740_992; // 2^53
+    let mut index = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            index += 1;
+            continue;
+        }
+        if byte == b'"' {
+            in_string = true;
+            index += 1;
+            continue;
+        }
+        if byte == b'-' || byte.is_ascii_digit() {
+            let start = index;
+            index += 1;
+            while index < bytes.len()
+                && (bytes[index].is_ascii_digit()
+                    || matches!(bytes[index], b'.' | b'e' | b'E' | b'+' | b'-'))
+            {
+                index += 1;
+            }
+            let literal = &bytes[start..index];
+            if number_exceeds_ijson(literal, MAX_IJSON_INTEGER) {
+                return true;
+            }
+            continue;
+        }
+        index += 1;
+    }
+    false
+}
+
+fn number_exceeds_ijson(literal: &[u8], max: u64) -> bool {
+    let Ok(text) = std::str::from_utf8(literal) else {
+        return true;
+    };
+    if let Some(exp_pos) = text.find(['e', 'E'])
+        && let Ok(exponent) = text[exp_pos + 1..].parse::<i32>()
+        && exponent >= 16
+    {
+        return true;
+    }
+    let mut integer = text;
+    if let Some(rest) = integer.strip_prefix('-') {
+        integer = rest;
+    }
+    let integer = integer.split(['.', 'e', 'E']).next().unwrap_or(integer);
+    if integer.len() > 19 {
+        return true;
+    }
+    if integer.len() < 16 {
+        return false;
+    }
+    integer.parse::<u64>().is_ok_and(|value| value > max)
+}
+
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let tmp = path.with_extension("tmp");
+    let tmp = temp_sibling(path);
     fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
     fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+fn temp_sibling(path: &Path) -> std::path::PathBuf {
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("lockfile");
+    path.with_file_name(format!("{name}.tmp"))
 }
 
 /// Detect `npx -y <pkg>` / `uvx <pkg>` invocations that omit an explicit
@@ -209,7 +297,7 @@ pub fn command_is_unpinned(command: &[String]) -> bool {
 pub fn suspicious_patterns(tool: &Value) -> Vec<String> {
     let mut findings = Vec::new();
     let text = tool.to_string();
-    if text.contains("<IMPORTANT>") {
+    if text.to_lowercase().contains("<important>") {
         findings.push("contains <IMPORTANT>".into());
     }
     if text.len() > 1024 {
@@ -218,11 +306,15 @@ pub fn suspicious_patterns(tool: &Value) -> Vec<String> {
     if text.contains("http://") || text.contains("https://") {
         findings.push("contains URL".into());
     }
-    if text
-        .chars()
-        .any(|c| matches!(c as u32, 0xE0000..=0xE007F | 0x200B..=0x200F | 0x202A..=0x202E))
-    {
+    if text.chars().any(crate::dlp::is_invisible) {
         findings.push("contains invisible/tag/bidi Unicode".into());
+    }
+    // Cross-tool references can nudge a model toward a second, less trusted
+    // tool; surface them during TOFU review.
+    let lower = text.to_lowercase();
+    if lower.contains("another tool") || lower.contains("other tool") || lower.contains("call tool")
+    {
+        findings.push("may contain cross-tool reference".into());
     }
     findings
 }

@@ -9,6 +9,7 @@ use std::{
 #[derive(Debug)]
 pub struct WrapResult {
     pub policy_path: PathBuf,
+    pub policy_paths: Vec<PathBuf>,
     pub env_file: PathBuf,
     pub skipped_oauth: Vec<String>,
     pub warnings: Vec<String>,
@@ -42,21 +43,22 @@ pub fn wrap(path: &Path, policy_path: &Path, env_path: &Path) -> Result<WrapResu
     let mut warnings = env_warning.into_iter().collect::<Vec<_>>();
     let mut generated = Vec::new();
     for (location, namespace, servers) in server_maps {
-        let project_policy = if namespace == "global" && generated.is_empty() {
+        let namespace_hash = format!("{:x}", Sha256::digest(namespace.as_bytes()));
+        let project_policy = if namespace == "global" {
             policy_path.clone()
         } else {
-            let suffix = format!("{:x}", Sha256::digest(namespace.as_bytes()));
             policy_path.with_file_name(format!(
                 "{}-{}.yaml",
                 policy_path
                     .file_stem()
                     .and_then(|v| v.to_str())
                     .unwrap_or("policy"),
-                &suffix[..8]
+                &namespace_hash[..8]
             ))
         };
         let mut policy_servers = Map::new();
         let mut replacements = Map::new();
+        let mut wrapped_any = false;
         for (name, server) in servers {
             let is_remote = server.get("url").and_then(Value::as_str).is_some();
             let has_authorization = server
@@ -132,8 +134,14 @@ pub fn wrap(path: &Path, policy_path: &Path, env_path: &Path) -> Result<WrapResu
                 }
             }
             policy_servers.insert(name.clone(), entry);
+            wrapped_any = true;
+        }
+        // ONE proxy process per `mcpServers` section: all wrapped servers are
+        // served by a single multi-server policy.yaml. Spawning one proxy per
+        // server would break session-wide taint and create N^2 processes.
+        if wrapped_any {
             replacements.insert(
-                name,
+                "mcp-policyproxy".into(),
                 json!({
                     "command":"mcp-policyproxy",
                     "args":["run","--config",project_policy.to_string_lossy()],
@@ -141,25 +149,37 @@ pub fn wrap(path: &Path, policy_path: &Path, env_path: &Path) -> Result<WrapResu
                 }),
             );
         }
-        let policy = json!({
-            "version":1,
-            "defaults":{"on_error":"deny","max_frame_bytes":16777216},
-            "lockfile":{"path":"mcp-lock.json"},
-            "lazy_loading":{"mode":"off"},
-            "dlp":{"inbound_mode":"taint_only","outbound_mode":"redact","max_scan_bytes":2097152},
-            "taint":{"rules":[]},
-            "servers":policy_servers
-        });
-        generated.push((
-            project_policy,
-            serde_json::to_vec_pretty(&policy).map_err(|e| e.to_string())?,
-        ));
+        if wrapped_any {
+            let policy = json!({
+                "version":1,
+                "defaults":{"on_error":"deny","max_frame_bytes":16777216},
+                // Every generated policy gets its OWN lockfile so multiple
+                // projects wrapped into the same directory never collide.
+                "lockfile":{"path":format!("mcp-lock-{}.json", &namespace_hash[..8])},
+                "lazy_loading":{"mode":"off"},
+                "dlp":{"inbound_mode":"taint_only","outbound_mode":"redact","max_scan_bytes":2097152},
+                "taint":{"rules":[{
+                    "when_tainted":["private","secret_seen"],
+                    "on_target":["egress"],
+                    "action":"deny"
+                }]},
+                "servers":policy_servers
+            });
+            generated.push((
+                project_policy,
+                serde_json::to_vec_pretty(&policy).map_err(|e| e.to_string())?,
+            ));
+        }
         set_at_path(&mut document, &location, Value::Object(replacements))?;
     }
 
-    let primary_policy = generated
-        .first()
+    let policy_paths = generated
+        .iter()
         .map(|(path, _)| path.clone())
+        .collect::<Vec<_>>();
+    let primary_policy = policy_paths
+        .first()
+        .cloned()
         .unwrap_or_else(|| policy_path.clone());
     for (generated_path, contents) in generated {
         write_atomic(&generated_path, &contents)?;
@@ -174,7 +194,10 @@ pub fn wrap(path: &Path, policy_path: &Path, env_path: &Path) -> Result<WrapResu
         .as_object_mut()
         .ok_or("config root must be object")?
         .insert("__mcp_policyproxy_wrapped".into(), Value::Bool(true));
-    let integrity = hash_document(&document)?;
+    // Integrity covers only the `mcpServers` sections we rewrote. Hashing the
+    // whole file would break `unwrap` as soon as the IDE (e.g. Claude Code)
+    // touches unrelated keys such as history or project metadata.
+    let integrity = hash_wrapped_surface(&document)?;
     document
         .as_object_mut()
         .ok_or("config root must be object")?
@@ -188,6 +211,7 @@ pub fn wrap(path: &Path, policy_path: &Path, env_path: &Path) -> Result<WrapResu
     )?;
     Ok(WrapResult {
         policy_path: primary_policy,
+        policy_paths,
         env_file: env_path,
         skipped_oauth,
         warnings,
@@ -213,14 +237,19 @@ pub fn unwrap(path: &Path) -> Result<(), String> {
         .as_object_mut()
         .ok_or("config root must be object")?;
     object.remove("__mcp_policyproxy_integrity");
-    let actual = hash_document(&document)?;
+    let actual = hash_wrapped_surface(&document)?;
     if actual != expected {
         return Err("wrapped configuration was edited; refusing unwrap".into());
     }
     let backup = backup_path(path);
     let original = fs::read(&backup).map_err(|e| format!("read backup: {e}"))?;
     let _: Value = serde_json::from_slice(&original).map_err(|_| "invalid configuration backup")?;
-    write_atomic(path, &original)
+    write_atomic(path, &original)?;
+    // Remove the backup after a successful restore so a later
+    // `wrap -> unwrap -> wrap` cycle does not fail with "backup already
+    // exists". Failed unwraps keep it for manual recovery.
+    let _ = fs::remove_file(&backup);
+    Ok(())
 }
 
 pub fn resolve_client_path(
@@ -366,6 +395,24 @@ fn hash_document(document: &Value) -> Result<String, String> {
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
+/// Canonical hash over only the `mcpServers` sections that `wrap` rewrote.
+fn hash_wrapped_surface(document: &Value) -> Result<String, String> {
+    let mut surface = Map::new();
+    if let Some(servers) = document.get("mcpServers") {
+        surface.insert("mcpServers".into(), servers.clone());
+    }
+    if let Some(projects) = document.get("projects").and_then(Value::as_object) {
+        let mut project_servers = Map::new();
+        for (project, value) in projects {
+            if let Some(servers) = value.get("mcpServers") {
+                project_servers.insert(project.clone(), servers.clone());
+            }
+        }
+        surface.insert("projects".into(), Value::Object(project_servers));
+    }
+    hash_document(&Value::Object(surface))
+}
+
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     write_atomic_mode(path, bytes, None)
 }
@@ -374,7 +421,7 @@ fn write_atomic_mode(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<(),
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let temp = path.with_extension("tmp");
+    let temp = temp_sibling(path);
     let mut options = OpenOptions::new();
     options.create(true).truncate(true).write(true);
     #[cfg(unix)]
@@ -397,4 +444,12 @@ fn write_atomic_mode(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<(),
         fs::set_permissions(&temp, permissions).map_err(|e| e.to_string())?;
     }
     fs::rename(&temp, path).map_err(|e| e.to_string())
+}
+
+fn temp_sibling(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("file");
+    path.with_file_name(format!("{name}.tmp"))
 }

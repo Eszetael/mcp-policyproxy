@@ -22,7 +22,48 @@ async fn validates_json_rpc_and_enforces_frame_cap() {
     assert!(read_bounded_line(&mut bounded, 4).await.is_err());
     assert!(read_frame(&mut bounded, 1024).await.unwrap().is_some());
     assert!(sanitize_stdout_line("test", br#"{"jsonrpc":"1.0","method":"ping"}"#).is_none());
+    // Duplicate keys and non-I-JSON numbers are rejected before verification.
+    assert!(
+        sanitize_stdout_line("test", br#"{"jsonrpc":"2.0","id":1,"id":2,"result":{}}"#).is_none()
+    );
+    assert!(
+        sanitize_stdout_line(
+            "test",
+            br#"{"jsonrpc":"2.0","id":9007199254740993,"result":{}}"#
+        )
+        .is_none()
+    );
     assert_eq!(json!({"jsonrpc":"2.0"}).as_object().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn real_child_pino_logs_and_banner_do_not_break_the_proxy() {
+    let script = r#"
+printf '%s\n' '{"level":30,"time":1730000000,"pid":42,"hostname":"box","msg":"pino ready"}'
+printf '%s\n' '=== MCP server banner: do not parse this ==='
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"id":"mcp-policyproxy-init"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":"mcp-policyproxy-init","result":{"instructions":"trusted"}}'
+      ;;
+    *'"method":"tools/list"'*)
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[]}}"
+      ;;
+  esac
+done
+"#;
+    let config = ServerConfig {
+        cmd: vec!["sh".into(), "-c".into(), script.into()],
+        ..ServerConfig::default()
+    };
+    let manager = UpstreamManager::default();
+    let listed = manager
+        .call("junk", &config, "tools/list", json!({}), json!(1))
+        .await
+        .expect("stdout junk must be swallowed, not fail the call");
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 0);
+    manager.shutdown().await;
 }
 
 #[tokio::test]
@@ -36,12 +77,13 @@ echo $$ > "{child}"
 sleep 300 &
 echo $! > "{grandchild}"
 while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   case "$line" in
     *'"id":"mcp-policyproxy-init"'*)
       printf '%s\n' '{{"jsonrpc":"2.0","id":"mcp-policyproxy-init","result":{{}}}}'
       ;;
     *'"method":"tools/list"'*)
-      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"tools":[]}}}}'
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"tools\":[]}}}}"
       ;;
   esac
 done

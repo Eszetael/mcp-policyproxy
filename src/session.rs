@@ -4,9 +4,9 @@ use std::collections::{BTreeSet, HashSet};
 pub struct Session {
     pub labels: BTreeSet<String>,
     pub secret_seen: bool,
-    pub secret_fingerprints: Vec<String>,
+    /// Keyed HMAC fingerprints of every secret observed in this session.
+    pub secret_fingerprints: HashSet<String>,
     pub elicitation_supported: bool,
-    pub denied_tools: HashSet<(String, String)>,
 }
 
 impl Session {

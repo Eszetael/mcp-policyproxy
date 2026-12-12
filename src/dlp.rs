@@ -1,9 +1,11 @@
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
 use hmac::{Hmac, Mac};
 use rand::RngCore;
 use regex::Regex;
 use serde_json::Value;
 use sha2::Sha256;
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::sync::OnceLock;
 use unicode_normalization::UnicodeNormalization;
 
@@ -19,9 +21,23 @@ pub struct Dlp {
 #[derive(Debug, Clone, Default)]
 pub struct ScanResult {
     pub value: Value,
+    /// Number of matched spans actually replaced with placeholders.
     pub redactions: usize,
+    /// Number of secret spans found, independent of `redact`.
+    pub detections: usize,
     pub fingerprints: Vec<String>,
     pub oversized: bool,
+}
+
+/// One detected secret occurrence.
+#[derive(Debug, Clone)]
+struct Detection {
+    detector: String,
+    secret: String,
+    /// Byte span in the normalized input. Present only for direct matches
+    /// over text that normalized to itself, so the untouched parts of the
+    /// original string can be preserved byte-for-byte when redacting.
+    span: Option<(usize, usize)>,
 }
 
 impl Dlp {
@@ -52,19 +68,71 @@ impl Dlp {
             &mut out.value,
             redact,
             &mut out.redactions,
+            &mut out.detections,
             &mut out.fingerprints,
         );
         out
     }
 
-    pub fn contains_known_fingerprint(&self, value: &Value, fingerprints: &[String]) -> bool {
-        let normalized = normalize(&value.to_string());
-        fingerprints.iter().any(|fp| {
-            secret_matches_with_decode(&normalized, &self.detectors)
-                .0
-                .iter()
-                .any(|(_, secret)| fingerprint(&self.key, secret) == *fp)
-        })
+    /// Return true when any previously observed secret (identified by its
+    /// keyed HMAC) appears in the payload, directly or encoded inside a JSON
+    /// string/field (URL/percent or base64, payloads of >= 20 chars).
+    pub fn contains_known_fingerprint(
+        &self,
+        value: &Value,
+        fingerprints: &HashSet<String>,
+    ) -> bool {
+        if fingerprints.is_empty() {
+            return false;
+        }
+        let mut matched = false;
+        self.walk_fingerprints(value, fingerprints, &mut matched);
+        if matched {
+            return true;
+        }
+        // The whole serialized blob can itself be base64 or URL encoded
+        // (e.g. an opaque resource cover), so check it as one candidate.
+        let blob = value.to_string();
+        self.text_has_known_fingerprint(&blob, fingerprints)
+    }
+
+    fn walk_fingerprints(&self, value: &Value, fingerprints: &HashSet<String>, matched: &mut bool) {
+        if *matched {
+            return;
+        }
+        match value {
+            Value::String(s) => {
+                if self.text_has_known_fingerprint(s, fingerprints) {
+                    *matched = true;
+                }
+            }
+            Value::Array(values) => {
+                for value in values {
+                    self.walk_fingerprints(value, fingerprints, matched);
+                }
+            }
+            Value::Object(map) => {
+                for (key, value) in map {
+                    if self.text_has_known_fingerprint(key, fingerprints) {
+                        *matched = true;
+                        return;
+                    }
+                    self.walk_fingerprints(value, fingerprints, matched);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn text_has_known_fingerprint(&self, input: &str, fingerprints: &HashSet<String>) -> bool {
+        for candidate in decoded_candidates(input) {
+            for detection in secret_matches_direct(&candidate, &self.detectors) {
+                if fingerprints.contains(&fingerprint(&self.key, &detection.secret)) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn walk(
@@ -72,65 +140,92 @@ impl Dlp {
         value: &mut Value,
         redact: bool,
         redactions: &mut usize,
+        detections: &mut usize,
         fingerprints: &mut Vec<String>,
     ) {
         match value {
             Value::String(s) => {
-                let normalized = normalize(s);
-                let (matches, decoded) = secret_matches_with_decode(&normalized, &self.detectors);
-                for (_, secret) in &matches {
-                    fingerprints.push(fingerprint(&self.key, secret));
-                }
-                if redact && !matches.is_empty() {
-                    if decoded {
-                        let (detector, secret) = &matches[0];
-                        *s = format!(
-                            "[REDACTED:{detector}:{}]",
-                            &fingerprint(&self.key, secret)[..8]
-                        );
-                        *redactions += 1;
-                        return;
-                    }
-                    let mut replaced = normalized;
-                    for (detector, secret) in matches.iter().rev() {
-                        let placeholder = format!(
-                            "[REDACTED:{detector}:{}]",
-                            &fingerprint(&self.key, secret)[..8]
-                        );
-                        replaced = replaced.replacen(secret, &placeholder, 1);
-                        *redactions += 1;
-                    }
-                    *s = replaced;
-                }
+                let found = detect_all(s, &self.detectors);
+                self.record(found, s, redact, redactions, detections, fingerprints);
             }
             Value::Array(values) => {
-                for v in values {
-                    self.walk(v, redact, redactions, fingerprints);
+                for value in values {
+                    self.walk(value, redact, redactions, detections, fingerprints);
                 }
             }
             Value::Object(map) => {
-                for (key, v) in map.iter_mut() {
-                    let normalized = normalize(key);
-                    let (matches, _) = secret_matches_with_decode(&normalized, &self.detectors);
-                    for (_, secret) in matches {
-                        fingerprints.push(fingerprint(&self.key, &secret));
+                // Take the map so keys can be redacted too (secrets in JSON
+                // object keys must not bypass detection or redaction).
+                let original = std::mem::take(map);
+                for (key, mut value) in original {
+                    self.walk(&mut value, redact, redactions, detections, fingerprints);
+                    let found = detect_all(&key, &self.detectors);
+                    let mut key_detections = 0;
+                    let mut placeholder_count = 0;
+                    for detection in &found {
+                        fingerprints.push(fingerprint(&self.key, &detection.secret));
+                        key_detections += 1;
                     }
-                    self.walk(v, redact, redactions, fingerprints);
+                    let new_key = if redact && !found.is_empty() {
+                        placeholder_count = found.len();
+                        redact_text(&key, &found, &self.key)
+                    } else {
+                        key.clone()
+                    };
+                    *detections += key_detections;
+                    *redactions += placeholder_count;
+                    map.insert(new_key, value);
                 }
             }
             _ => {}
         }
     }
+
+    fn record(
+        &self,
+        found: Vec<Detection>,
+        original: &mut String,
+        redact: bool,
+        redactions: &mut usize,
+        detections: &mut usize,
+        fingerprints: &mut Vec<String>,
+    ) {
+        if found.is_empty() {
+            return;
+        }
+        *detections += found.len();
+        for detection in &found {
+            fingerprints.push(fingerprint(&self.key, &detection.secret));
+        }
+        if redact {
+            let replaced = redact_text(original, &found, &self.key);
+            *redactions += found.len();
+            *original = replaced;
+        }
+    }
 }
 
-fn normalize(input: &str) -> String {
-    input
-        .nfkc()
-        .filter(|c| {
-            let n = *c as u32;
-            !matches!(n, 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x206F | 0xFEFF)
-        })
-        .collect()
+/// Normalize a candidate: NFKC plus removal of zero-width/bidi controls and
+/// BOM. This is used for *matching* only; redaction never rewrites the
+/// untouched parts of a string with this normalized form.
+pub fn normalize(input: &str) -> String {
+    input.nfkc().filter(|c| !is_invisible(*c)).collect()
+}
+
+pub fn is_invisible(c: char) -> bool {
+    let n = c as u32;
+    matches!(
+        n,
+        0x00AD
+            | 0x034F
+            | 0x061C
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x206F
+            | 0xFEFF
+            | 0xE0000..=0xE007F
+    )
 }
 
 fn fingerprint(key: &[u8], secret: &str) -> String {
@@ -139,73 +234,219 @@ fn fingerprint(key: &[u8], secret: &str) -> String {
     format!("{:x}", mac.finalize().into_bytes())
 }
 
-fn secret_matches_with_decode(input: &str, enabled: &[String]) -> (Vec<(String, String)>, bool) {
-    let direct = secret_matches_direct(input, enabled);
-    if !direct.is_empty() {
-        return (direct, false);
+/// Replace every detected secret, preserving the original bytes of the
+/// untouched parts whenever possible. When a match was only visible after
+/// NFKC/zero-width normalization, decoding, or token extraction, spans cannot
+/// be mapped back safely, so the whole string is replaced fail-closed.
+fn redact_text(original: &str, found: &[Detection], key: &[u8]) -> String {
+    if found.is_empty() {
+        return original.to_owned();
     }
-    if input.len() < 20 {
-        return (Vec::new(), false);
-    }
-    let percent_decoded = urlencoding::decode(input).unwrap_or(Cow::Borrowed(input));
-    if percent_decoded != input {
-        let decoded = normalize(&percent_decoded);
-        let found = secret_matches_direct(&decoded, enabled);
-        if !found.is_empty() {
-            return (found, true);
+    let normalized = normalize(original);
+    let all_spanned = found.iter().all(|detection| detection.span.is_some());
+    if all_spanned && normalized == original {
+        let mut spans = found
+            .iter()
+            .filter_map(|detection| {
+                detection
+                    .span
+                    .map(|(start, end)| (start, end, &detection.detector))
+            })
+            .collect::<Vec<_>>();
+        spans.sort_by_key(|(start, _, _)| *start);
+        let mut output = String::with_capacity(original.len());
+        let mut cursor = 0usize;
+        for (start, end, detector) in spans {
+            if start < cursor || end > original.len() {
+                return whole_string_placeholder(found, key);
+            }
+            let secret = &original[start..end];
+            output.push_str(&original[cursor..start]);
+            output.push_str(&placeholder(detector, key, secret));
+            cursor = end;
         }
+        output.push_str(&original[cursor..]);
+        return output;
     }
-    use base64::Engine;
-    for engine in [
-        &base64::engine::general_purpose::STANDARD,
-        &base64::engine::general_purpose::URL_SAFE,
-        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-    ] {
-        if let Ok(bytes) = engine.decode(input)
-            && let Ok(text) = std::str::from_utf8(&bytes)
-        {
-            let found = secret_matches_direct(&normalize(text), enabled);
-            if !found.is_empty() {
-                return (found, true);
+    whole_string_placeholder(found, key)
+}
+
+fn whole_string_placeholder(found: &[Detection], key: &[u8]) -> String {
+    found
+        .iter()
+        .map(|detection| placeholder(&detection.detector, key, &detection.secret))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn placeholder(detector: &str, key: &[u8], secret: &str) -> String {
+    format!("[REDACTED:{detector}:{}]", &fingerprint(key, secret)[..8])
+}
+
+/// Detect every direct occurrence plus URL/base64 decoded variants. Matches
+/// are deduplicated by detector+secret so the same secret seen both directly
+/// and encoded is redacted and fingerprinted once.
+fn detect_all(input: &str, enabled: &[String]) -> Vec<Detection> {
+    let normalized = normalize(input);
+    let unchanged = normalized == input;
+    let mut found = secret_matches_direct_with_spans(&normalized, enabled, unchanged);
+    let mut seen = found
+        .iter()
+        .map(|detection| (detection.detector.clone(), detection.secret.clone()))
+        .collect::<HashSet<_>>();
+    for candidate in decoded_candidates(input) {
+        if candidate == normalized {
+            continue;
+        }
+        for detection in secret_matches_direct(&candidate, enabled) {
+            let key = (detection.detector.clone(), detection.secret.clone());
+            if seen.insert(key) {
+                found.push(Detection {
+                    detector: detection.detector,
+                    secret: detection.secret,
+                    span: None,
+                });
             }
         }
     }
-    (Vec::new(), false)
+    found
 }
 
-fn secret_matches_direct(input: &str, enabled: &[String]) -> Vec<(String, String)> {
-    // Prefix filter avoids running expressions on ordinary source/text.
-    let bytes = input.as_bytes();
-    let candidate = b"Aghxs-krR"
-        .iter()
-        .any(|byte| memchr::memchr(*byte, bytes).is_some());
-    if !candidate {
-        return Vec::new();
+/// Direct + decoded candidate strings. The first entry is always the
+/// normalized original; later entries are whole-string URL/base64 decodes and
+/// long base64-looking tokens (for JSON fields such as `{"data":"..."}`).
+pub fn decoded_candidates(input: &str) -> Vec<String> {
+    let mut candidates = vec![normalize(input)];
+    let percent_decoded = urlencoding::decode(input).unwrap_or(Cow::Borrowed(input));
+    let percent_decoded = normalize(&percent_decoded);
+    if !candidates.contains(&percent_decoded) {
+        candidates.push(percent_decoded);
     }
+    if input.len() >= 20 {
+        use base64::Engine;
+        for engine in [
+            &base64::engine::general_purpose::STANDARD,
+            &base64::engine::general_purpose::URL_SAFE,
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        ] {
+            if let Ok(bytes) = engine.decode(input)
+                && let Ok(text) = std::str::from_utf8(&bytes)
+            {
+                let decoded = normalize(text);
+                if !candidates.contains(&decoded) {
+                    candidates.push(decoded);
+                }
+                break;
+            }
+        }
+    }
+    for token in base64_tokens(input) {
+        use base64::Engine;
+        for engine in [
+            &base64::engine::general_purpose::STANDARD,
+            &base64::engine::general_purpose::URL_SAFE,
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        ] {
+            if let Ok(bytes) = engine.decode(token)
+                && let Ok(text) = std::str::from_utf8(&bytes)
+            {
+                let decoded = normalize(text);
+                if !candidates.contains(&decoded) {
+                    candidates.push(decoded);
+                }
+                break;
+            }
+        }
+    }
+    candidates
+}
+
+/// Long base64-looking substrings inside a larger text (e.g. JSON fields).
+fn base64_tokens(input: &str) -> Vec<&str> {
+    static TOKENS: OnceLock<Regex> = OnceLock::new();
+    let pattern = TOKENS.get_or_init(|| {
+        Regex::new(r"[A-Za-z0-9_+/\-]{20,}={0,2}").expect("static base64 token regex")
+    });
+    pattern
+        .find_iter(input)
+        .map(|found| found.as_str())
+        .filter(|token| token.len() >= 20)
+        .collect()
+}
+
+fn secret_matches_direct_with_spans(
+    input: &str,
+    enabled: &[String],
+    keep_spans: bool,
+) -> Vec<Detection> {
     let mut found = Vec::new();
+    if !prefilter_matches(input) {
+        return found;
+    }
     for (name, pattern) in detector_patterns() {
-        if !enabled.iter().any(|d| d == name) {
+        if !enabled.iter().any(|detector| detector == name) {
             continue;
         }
-        if let Some(re) = pattern.captures(input)
-            && let Some(m) = re.get(0)
-        {
+        for captures in pattern.captures_iter(input) {
+            let Some(matched) = captures.get(0) else {
+                continue;
+            };
             if *name == "db_url"
-                && re.get(1).is_some_and(|host| {
+                && captures.get(1).is_some_and(|host| {
                     matches!(
                         host.as_str().to_ascii_lowercase().as_str(),
-                        "localhost" | "127.0.0.1"
+                        "localhost" | "127.0.0.1" | "::1"
                     )
                 })
             {
+                // Localhost credentials are not egress-relevant; keep scanning
+                // the remaining matches so a production URL later in the same
+                // string is still caught.
                 continue;
             }
-            found.push((name.to_string(), m.as_str().to_owned()));
+            found.push(Detection {
+                detector: name.to_string(),
+                secret: matched.as_str().to_owned(),
+                span: keep_spans.then_some((matched.start(), matched.end())),
+            });
         }
     }
-    found.sort_by_key(|(_, s)| s.len());
-    found.dedup_by(|a, b| a.1 == b.1);
     found
+}
+
+fn secret_matches_direct(input: &str, enabled: &[String]) -> Vec<Detection> {
+    secret_matches_direct_with_spans(input, enabled, false)
+}
+
+/// Case-insensitive prefix pre-filter. Anything that cannot plausibly contain
+/// a detector trigger is skipped before running the regular expressions.
+fn prefilter_matches(input: &str) -> bool {
+    static PREFILTER: OnceLock<AhoCorasick> = OnceLock::new();
+    let matcher = PREFILTER.get_or_init(|| {
+        AhoCorasickBuilder::new()
+            .ascii_case_insensitive(true)
+            .build([
+                "AKIA",
+                "ASIA",
+                "ghp_",
+                "gho_",
+                "ghu_",
+                "ghs_",
+                "ghr_",
+                "github_pat_",
+                "xoxb-",
+                "xoxp-",
+                "xoxr-",
+                "sk-ant-",
+                "sk-proj-",
+                "sk_live_",
+                "rk_live_",
+                "-----BEGIN",
+                "://",
+            ])
+            .expect("static prefix pre-filter")
+    });
+    matcher.is_match(input)
 }
 
 fn detector_patterns() -> &'static [(&'static str, Regex)] {
@@ -230,6 +471,7 @@ mod tests {
         let d = Dlp::new(2048, vec!["aws".into()]);
         let result = d.scan(&serde_json::json!({"token":"AKIA1234567890ABCDEF","uuid":"550e8400-e29b-41d4-a716-446655440000"}), true);
         assert_eq!(result.redactions, 1);
+        assert_eq!(result.detections, 1);
         assert!(
             result.value["token"]
                 .as_str()
@@ -237,5 +479,59 @@ mod tests {
                 .starts_with("[REDACTED:aws:")
         );
         assert!(result.value["uuid"].as_str().unwrap().starts_with("550e"));
+    }
+
+    #[test]
+    fn scans_every_match_including_multiple_db_urls_and_uppercase() {
+        let d = Dlp::new(1 << 20, vec!["db_url".into()]);
+        let scan = d.scan(
+            &serde_json::json!({
+                "text":"postgres://u:p@localhost/dev MYSQL://ROOT:PW@DB.IO/PROD"
+            }),
+            true,
+        );
+        assert_eq!(scan.detections, 1);
+        assert!(
+            scan.value["text"]
+                .as_str()
+                .unwrap()
+                .contains("[REDACTED:db_url:")
+        );
+        assert!(!scan.value["text"].as_str().unwrap().contains("ROOT:PW"));
+    }
+
+    #[test]
+    fn object_keys_are_scanned_and_redacted() {
+        let d = Dlp::new(1 << 20, vec!["aws".into()]);
+        let scan = d.scan(&serde_json::json!({"AKIA1234567890ABCDEF":"value"}), true);
+        assert_eq!(scan.detections, 1);
+        assert_eq!(scan.redactions, 1);
+        let object = scan.value.as_object().unwrap();
+        assert!(object.keys().next().unwrap().starts_with("[REDACTED:aws:"));
+    }
+
+    #[test]
+    fn redaction_preserves_untouched_bytes() {
+        let d = Dlp::new(1 << 20, vec!["aws".into()]);
+        let original = "keep\tthis  text and AKIA1234567890ABCDEF end";
+        let scan = d.scan(&serde_json::json!({"text": original}), true);
+        let replaced = scan.value["text"].as_str().unwrap();
+        assert!(replaced.starts_with("keep\tthis  text and [REDACTED:aws:"));
+        assert!(replaced.ends_with(" end"));
+    }
+
+    #[test]
+    fn normalized_only_match_is_redacted_fail_closed() {
+        let d = Dlp::new(1 << 20, vec!["aws".into()]);
+        // Full-width characters hide the token until NFKC; spans cannot be
+        // mapped back, so the whole string is replaced (never re-normalized).
+        let scan = d.scan(
+            &serde_json::json!({"text":"ｋｅｅｐ AKIA1234567890ABCDEF"}),
+            true,
+        );
+        assert_eq!(scan.detections, 1);
+        let replaced = scan.value["text"].as_str().unwrap();
+        assert!(!replaced.contains("AKIA"));
+        assert!(replaced.starts_with("[REDACTED:aws:"));
     }
 }

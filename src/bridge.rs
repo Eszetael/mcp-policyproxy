@@ -51,6 +51,7 @@ pub fn parse_sse(text: &str) -> Vec<Value> {
             if data.is_empty() || data == "[DONE]" {
                 None
             } else {
+                crate::lockfile::validate_upstream_json(data.as_bytes()).ok()?;
                 serde_json::from_str(&data).ok()
             }
         })
