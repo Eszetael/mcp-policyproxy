@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Protected paths are compared in every Unicode normalization form (NFC, NFD,
+  NFKC, NFKD, plus case-folded variants) and by device+inode: a protected
+  policy, secrets file, lockfile, audit log, client config/backup or `wrap`
+  state file can no longer be read, overwritten, moved or served via
+  `resources/read` through an equivalent directory/file name (NFC vs NFD,
+  fullwidth compatibility letters, mixed case on case-insensitive filesystems,
+  hard links or bind mounts). The candidate's canonical parent is also
+  resolved, so a not-yet-existing file is checked through its real directory.
+- Path arguments containing Unicode format/control characters (`Cc`/`Cf`:
+  zero-width spaces/joiners, bidi embeddings/overrides/isolates, soft hyphen,
+  BOM, tag characters) now fail closed instead of being stripped into a
+  look-alike path by DLP normalization.
 - Added one strict path/URI validator shared by tool arguments,
   `resources/read` and path-shaped `arg_constraints`: ASCII/C1 controls
   (TAB/CR/NUL), leading/trailing whitespace, backslashes, encoded separators or

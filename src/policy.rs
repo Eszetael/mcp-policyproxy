@@ -2,7 +2,8 @@ use crate::{config::ServerConfig, session::Session};
 use globset::{GlobBuilder, GlobMatcher};
 use serde_json::Value;
 use std::borrow::Cow;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use unicode_normalization::UnicodeNormalization;
 
 pub fn allowed(server: &ServerConfig, tool: &str, annotations_read_only_pinned: bool) -> bool {
     if matches_any(&server.deny_tools, tool) {
@@ -165,8 +166,16 @@ fn string_hits(
     extra_bases: &[String],
     check_dirs: bool,
 ) -> bool {
-    let normalized = crate::dlp::normalize(text);
     let selected = key.is_some_and(|key| is_path_key(key) || schema_marks_path(schema, key));
+    // Fail closed on Unicode format/control characters (Cf/Cc) before the
+    // DLP normalization silently strips them: a zero-width joiner or bidi
+    // override can make two different byte strings render as the same path,
+    // so a path argument containing one is denied instead of being rewritten
+    // into a look-alike.
+    if (selected || looks_path_shaped(text)) && contains_format_or_control(text) {
+        return true;
+    }
+    let normalized = crate::dlp::normalize(text);
     let path_shaped = looks_path_shaped(&normalized);
     if !(selected || path_shaped) {
         return false;
@@ -304,8 +313,9 @@ fn candidate_path_hits(
 }
 
 fn path_hits(value: &str, protected: &ProtectedPaths, check_dirs: bool) -> bool {
-    normalized_candidates(value).iter().any(|candidate| {
-        if protected
+    let candidates = normalized_candidates(value);
+    let name_hit = candidates.iter().any(|candidate| {
+        protected
             .files
             .iter()
             .any(|path| same_path(candidate, path))
@@ -313,21 +323,42 @@ fn path_hits(value: &str, protected: &ProtectedPaths, check_dirs: bool) -> bool 
                 .roots
                 .iter()
                 .any(|root| is_within(candidate, root))
-        {
-            return true;
-        }
-        check_dirs
-            && protected
-                .dirs
-                .iter()
-                .any(|dir| is_same_or_ancestor(candidate, dir))
+            || (check_dirs
+                && protected
+                    .dirs
+                    .iter()
+                    .any(|dir| is_same_or_ancestor(candidate, dir)))
+    });
+    if name_hit {
+        return true;
+    }
+    // Filesystem identity: a hard link, a rename through an equivalent name or
+    // a bind mount can present a protected file/directory under a completely
+    // unrelated path. Compare device+inode where the platform exposes it.
+    candidates.iter().any(|candidate| {
+        path_identity(Path::new(candidate)).is_some_and(|identity| {
+            protected.file_ids.contains(&identity)
+                || (check_dirs && protected.dir_ids.contains(&identity))
+        })
     })
 }
 
 fn is_within(candidate: &str, root: &str) -> bool {
-    let candidate = path_key(candidate);
-    let root = path_key(root);
-    candidate == root || candidate.starts_with(&format!("{root}/"))
+    let candidates = path_keys(candidate);
+    let roots = path_keys(root);
+    candidates
+        .iter()
+        .any(|candidate| roots.iter().any(|root| key_is_within(candidate, root)))
+}
+
+fn key_is_within(candidate: &str, root: &str) -> bool {
+    if candidate == root {
+        return true;
+    }
+    if root == "/" {
+        return candidate.starts_with('/');
+    }
+    candidate.starts_with(&format!("{root}/"))
 }
 
 fn relative_tail_hits(value: &str, protected: &ProtectedPaths, check_dirs: bool) -> bool {
@@ -368,13 +399,10 @@ fn relative_starts_with_root(components: &[String], root: &str) -> bool {
         return false;
     }
     let root_tail = &root_parts[root_parts.len() - length..];
-    root_tail.iter().zip(components).all(|(left, right)| {
-        if cfg!(windows) {
-            left.eq_ignore_ascii_case(right)
-        } else {
-            left == right
-        }
-    })
+    root_tail
+        .iter()
+        .zip(components)
+        .all(|(left, right)| components_match(left, right))
 }
 
 fn relative_components(value: &str) -> Option<Vec<String>> {
@@ -408,13 +436,9 @@ fn ends_with_components(path: &str, components: &[String]) -> bool {
         return false;
     }
     let tail = &parts[parts.len() - components.len()..];
-    tail.iter().zip(components).all(|(left, right)| {
-        if cfg!(windows) {
-            left.eq_ignore_ascii_case(right)
-        } else {
-            left == right
-        }
-    })
+    tail.iter()
+        .zip(components)
+        .all(|(left, right)| components_match(left, right))
 }
 
 /// True for a `file:` URI regardless of scheme case.
@@ -443,6 +467,12 @@ pub fn normalize_file_uri(value: &str) -> Option<String> {
 /// non-local `file:` hosts, query/fragment on file URIs, non-path URI schemes
 /// and any path that is changed by slash/dot normalization.
 pub fn validate_path_argument(value: &str) -> Result<String, String> {
+    // Reject Unicode format/control characters on the raw value: the DLP
+    // normalization below strips zero-width and bidi marks, which would
+    // otherwise turn `po\u{200d}licy.yaml` into `policy.yaml` silently.
+    if contains_format_or_control(value) {
+        return Err("path contains Unicode format or control characters".into());
+    }
     let normalized = crate::dlp::normalize(value);
     let value = normalized.as_str();
     if value.is_empty() {
@@ -485,6 +515,43 @@ pub fn validate_path_argument(value: &str) -> Result<String, String> {
         return Err("unsupported URI scheme for a filesystem path".into());
     }
     finish_path(expand_home(value))
+}
+
+/// Unicode `Cc`/`Cf` characters that must never appear in a path argument.
+/// Zero-width spaces/joiners, bidi embeddings/overrides/isolates, the soft
+/// hyphen and the BOM are how a path can render like a protected name while
+/// denoting a different byte string (or vice versa).
+fn contains_format_or_control(value: &str) -> bool {
+    value
+        .chars()
+        .any(|c| c.is_control() || c == '\u{7f}' || is_format_char(c))
+}
+
+fn is_format_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x00AD
+            | 0x0600..=0x0605
+            | 0x061C
+            | 0x06DD
+            | 0x070F
+            | 0x0890..=0x0891
+            | 0x08E2
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0001
+            | 0xE0020..=0xE007F
+    )
 }
 
 fn reject_encoded_separators(value: &str) -> Result<(), String> {
@@ -549,33 +616,123 @@ pub fn server_path_bases(config: &ServerConfig) -> Vec<String> {
 }
 
 fn same_path(candidate: &str, protected: &str) -> bool {
-    path_key(candidate) == path_key(protected)
+    let candidates = path_keys(candidate);
+    let protected = path_keys(protected);
+    candidates
+        .iter()
+        .any(|candidate| protected.iter().any(|protected| candidate == protected))
 }
 
+/// Canonical comparison key for a path: backslashes are unified, duplicate or
+/// `.` separators removed and trailing separators dropped.
 fn path_key(value: &str) -> String {
     let normalized = normalize_path(value);
     let trimmed = normalized.trim_end_matches('/');
-    let key = if trimmed.is_empty() { "/" } else { trimmed };
-    if cfg!(windows) {
-        key.to_lowercase()
+    if trimmed.is_empty() {
+        "/".to_owned()
     } else {
-        key.to_owned()
+        trimmed.to_owned()
     }
+}
+
+/// Every Unicode normalization form a path may be spelled in. Filesystems
+/// disagree about NFC/NFD (macOS normalizes, Linux does not) and compatibility
+/// characters (fullwidth letters, ligatures) can denote an existing name.
+/// A protected path is protected in every form it can take, and the case
+/// folded variants are included so a case-insensitive filesystem or mount
+/// cannot reach the same file under `POLICY.YAML`.
+fn path_keys(value: &str) -> Vec<String> {
+    let key = path_key(value);
+    let mut keys = Vec::new();
+    for normalize in [nfc_component, nfd_component, nfkc_component, nfkd_component] {
+        let form = normalize_components(&key, normalize);
+        push_unique(&mut keys, &form);
+        push_unique(&mut keys, &form.to_lowercase());
+    }
+    keys
+}
+
+fn normalize_components(key: &str, normalize: fn(&str) -> String) -> String {
+    key.split('/').map(normalize).collect::<Vec<_>>().join("/")
+}
+
+fn nfc_component(value: &str) -> String {
+    value.nfc().collect()
+}
+
+fn nfd_component(value: &str) -> String {
+    value.nfd().collect()
+}
+
+fn nfkc_component(value: &str) -> String {
+    value.nfkc().collect()
+}
+
+fn nfkd_component(value: &str) -> String {
+    value.nfkd().collect()
+}
+
+/// Path components are equal when any normalization (and case folded) form of
+/// one equals any form of the other.
+fn components_match(left: &str, right: &str) -> bool {
+    let left = component_keys(left);
+    let right = component_keys(right);
+    left.iter()
+        .any(|left| right.iter().any(|right| left == right))
+}
+
+fn component_keys(part: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    for normalize in [nfc_component, nfd_component, nfkc_component, nfkd_component] {
+        let form = normalize(part);
+        push_unique(&mut keys, &form);
+        push_unique(&mut keys, &form.to_lowercase());
+    }
+    keys
 }
 
 /// True when `candidate` is `dir` itself or one of its ancestors. Moving an
 /// ancestor moves the protected directory with it.
 fn is_same_or_ancestor(candidate: &str, dir: &str) -> bool {
-    let candidate = path_key(candidate);
-    let dir = path_key(dir);
-    if candidate == "/" {
-        return false;
-    }
-    candidate == dir || dir.starts_with(&format!("{candidate}/"))
+    let candidates = path_keys(candidate);
+    let dirs = path_keys(dir);
+    candidates.iter().any(|candidate| {
+        candidate != "/"
+            && dirs
+                .iter()
+                .any(|dir| candidate == dir || dir.starts_with(&format!("{candidate}/")))
+    })
+}
+
+/// Device+inode identity for a path, so a protected file or directory cannot
+/// be reached through a hard link, a bind mount or an equivalent spelling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PathIdentity {
+    pub device: u64,
+    pub inode: u64,
+}
+
+#[cfg(unix)]
+fn path_identity(path: &Path) -> Option<PathIdentity> {
+    use std::os::unix::fs::MetadataExt;
+
+    std::fs::metadata(path).ok().map(|metadata| PathIdentity {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+    })
+}
+
+#[cfg(not(unix))]
+fn path_identity(_path: &Path) -> Option<PathIdentity> {
+    // Windows has no portable inode; canonical/realpath matching in
+    // `normalized_candidates` is the identity check there.
+    None
 }
 
 /// Every normalized absolute form a call argument may denote: the raw path,
-/// its canonicalized (symlink-resolved) form and a lexically cleaned form.
+/// its canonicalized (symlink-resolved) form, the canonical parent joined with
+/// the requested leaf (so a not-yet-existing file still resolves through an
+/// equivalent directory name) and a lexically cleaned form.
 fn normalized_candidates(value: &str) -> Vec<String> {
     let value = value.strip_prefix("file://").unwrap_or(value);
     if value.is_empty() || value.starts_with("data:") {
@@ -596,6 +753,14 @@ fn normalized_candidates(value: &str) -> Vec<String> {
         push_unique(
             &mut candidates,
             &normalize_path(&canonical.to_string_lossy()),
+        );
+    }
+    if let (Some(parent), Some(name)) = (absolute.parent(), absolute.file_name())
+        && let Ok(canonical_parent) = std::fs::canonicalize(parent)
+    {
+        push_unique(
+            &mut candidates,
+            &normalize_path(&canonical_parent.join(name).to_string_lossy()),
         );
     }
     let lexical = lexical_normalize(&absolute);
@@ -662,6 +827,10 @@ pub struct ProtectedPaths {
     pub roots: Vec<String>,
     /// Directories relative call arguments may be resolved against.
     pub bases: Vec<String>,
+    /// Device+inode of every protected file (where the platform exposes it).
+    pub file_ids: Vec<PathIdentity>,
+    /// Device+inode of every protected directory (where available).
+    pub dir_ids: Vec<PathIdentity>,
 }
 
 impl ProtectedPaths {
@@ -683,6 +852,11 @@ impl ProtectedPaths {
         let text = normalize_path(&canonical.to_string_lossy());
         push_unique(&mut self.roots, &text);
         push_unique(&mut self.dirs, &text);
+        if let Some(identity) = path_identity(&canonical)
+            && !self.dir_ids.contains(&identity)
+        {
+            self.dir_ids.push(identity);
+        }
     }
 }
 
@@ -710,6 +884,11 @@ pub fn canonical_protected_paths(paths: &[String]) -> ProtectedPaths {
             &mut protected.files,
             &normalize_path(&canonical.to_string_lossy()),
         );
+        if let Some(identity) = path_identity(&canonical)
+            && !protected.file_ids.contains(&identity)
+        {
+            protected.file_ids.push(identity);
+        }
         let mut current = canonical.parent().map(std::path::Path::to_path_buf);
         while let Some(dir) = current {
             // Never protect a filesystem root: every path would be "inside".
@@ -718,6 +897,11 @@ pub fn canonical_protected_paths(paths: &[String]) -> ProtectedPaths {
             }
             let text = normalize_path(&dir.to_string_lossy());
             push_unique(&mut protected.dirs, &text);
+            if let Some(identity) = path_identity(&dir)
+                && !protected.dir_ids.contains(&identity)
+            {
+                protected.dir_ids.push(identity);
+            }
             if is_home_dir(&dir) {
                 break;
             }
@@ -1471,6 +1655,211 @@ mod tests {
             &json!({"path": other.join("notes.txt")}),
             &rooted,
             "read_file"
+        ));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Every path spelling that denotes the protected file must be denied for
+    /// reads, writes, moves and `file:` resources. The table covers NFC vs
+    /// NFD, NFKC compatibility characters (fullwidth letters), zero-width
+    /// joiners, a bidi override and case variants.
+    #[test]
+    fn unicode_equivalent_protected_names_are_denied_everywhere() {
+        let root = fixture("unicode-forms");
+        let nfc_dir = root.join("caf\u{e9}");
+        std::fs::create_dir_all(&nfc_dir).unwrap();
+        let policy = nfc_dir.join("policy.yaml");
+        std::fs::write(&policy, b"version: 1").unwrap();
+        let protected = canonical_protected_paths(&[policy.to_string_lossy().into_owned()]);
+
+        let file_variants = [
+            ("nfc", nfc_dir.join("policy.yaml")),
+            ("nfd-directory", root.join("cafe\u{301}/policy.yaml")),
+            (
+                "nfkc-fullwidth-file",
+                nfc_dir.join("\u{ff50}\u{ff4f}\u{ff4c}\u{ff49}\u{ff43}\u{ff59}.yaml"),
+            ),
+            (
+                "nfd-directory-and-fullwidth-file",
+                root.join("cafe\u{301}/\u{ff50}\u{ff4f}\u{ff4c}\u{ff49}\u{ff43}\u{ff59}.yaml"),
+            ),
+            ("zero-width-joiner", nfc_dir.join("policy\u{200d}.yaml")),
+            ("rtl-override", nfc_dir.join("policy\u{202e}.yaml")),
+            ("word-joiner", nfc_dir.join("policy\u{2060}.yaml")),
+            ("mixed-case", root.join("CAF\u{c9}/POLICY.YAML")),
+        ];
+        for (label, path) in &file_variants {
+            let path = path.to_string_lossy().into_owned();
+            for tool in ["read_text_file", "write_file", "read_file"] {
+                assert!(
+                    self_protect(&json!({"path": path}), &protected, tool),
+                    "{label}: {tool} accepted {path:?}"
+                );
+            }
+            assert!(
+                self_protect(
+                    &json!({"uri": format!("file://{path}")}),
+                    &protected,
+                    "resources/read"
+                ),
+                "{label}: resources/read accepted {path:?}"
+            );
+        }
+
+        let directory_variants = [
+            ("nfc", nfc_dir.clone()),
+            ("nfd-directory", root.join("cafe\u{301}")),
+            (
+                "nfkc-fullwidth-directory",
+                root.join("\u{ff43}\u{ff41}\u{ff46}\u{e9}"),
+            ),
+            ("mixed-case", root.join("CAF\u{c9}")),
+        ];
+        for (label, dir) in &directory_variants {
+            assert!(
+                self_protect(
+                    &json!({"source": dir, "destination": root.join("moved")}),
+                    &protected,
+                    "move_file"
+                ),
+                "{label}: move_file accepted {}",
+                dir.display()
+            );
+        }
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A protected path recorded in NFD (as macOS or an NFD-created directory
+    /// presents it) must still match a request spelled in NFC.
+    #[test]
+    fn protected_path_recorded_in_nfd_is_denied_in_nfc() {
+        let root = fixture("unicode-nfd-protected");
+        let nfd_dir = root.join("cafe\u{301}");
+        std::fs::create_dir_all(&nfd_dir).unwrap();
+        let nfd_policy = nfd_dir.join("policy.yaml");
+        std::fs::write(&nfd_policy, b"version: 1").unwrap();
+        let protected = canonical_protected_paths(&[nfd_policy.to_string_lossy().into_owned()]);
+
+        let nfc_policy = root.join("caf\u{e9}/policy.yaml");
+        assert!(self_protect(
+            &json!({"path": nfc_policy}),
+            &protected,
+            "read_file"
+        ));
+        assert!(self_protect(
+            &json!({"uri": format!("file://{}", nfc_policy.to_string_lossy())}),
+            &protected,
+            "resources/read"
+        ));
+        assert!(self_protect(
+            &json!({"source": root.join("caf\u{e9}"), "destination": root.join("moved")}),
+            &protected,
+            "move_file"
+        ));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Ordinary Unicode names outside the protected set stay usable, in both
+    /// NFC and NFD spelling, and siblings of a protected file stay readable.
+    #[test]
+    fn ordinary_unicode_names_outside_protected_paths_are_allowed() {
+        let root = fixture("unicode-ordinary");
+        let nfc_dir = root.join("caf\u{e9}");
+        std::fs::create_dir_all(&nfc_dir).unwrap();
+        let policy = nfc_dir.join("policy.yaml");
+        std::fs::write(&policy, b"version: 1").unwrap();
+        std::fs::write(nfc_dir.join("notes.txt"), b"notes").unwrap();
+        let zalosl = root.join("za\u{17c}\u{f3}\u{142}\u{107}.txt");
+        std::fs::write(&zalosl, b"polish").unwrap();
+        let japanese = root.join("\u{65e5}\u{672c}\u{8a9e}\u{30d5}\u{30a1}\u{30a4}\u{30eb}.txt");
+        std::fs::write(&japanese, b"japanese").unwrap();
+        let protected = canonical_protected_paths(&[policy.to_string_lossy().into_owned()]);
+
+        let allowed = [
+            nfc_dir.join("notes.txt"),
+            zalosl.clone(),
+            root.join("za\u{17c}o\u{301}\u{142}c\u{301}.txt"),
+            japanese.clone(),
+            root.join("\u{ff5a}\u{ff41}\u{ff5a}.txt"),
+            root.join("cafe\u{301}/notes.txt"),
+        ];
+        for path in &allowed {
+            let path = path.to_string_lossy().into_owned();
+            for tool in ["read_text_file", "write_file"] {
+                assert!(
+                    !self_protect(&json!({"path": path}), &protected, tool),
+                    "{tool} blocked ordinary path {path:?}"
+                );
+            }
+            assert!(
+                !self_protect(
+                    &json!({"uri": format!("file://{path}")}),
+                    &protected,
+                    "resources/read"
+                ),
+                "resources/read blocked ordinary path {path:?}"
+            );
+            assert!(
+                validate_path_argument(&path).is_ok(),
+                "validator rejected ordinary path {path:?}"
+            );
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Zero-width/bidi/control/format characters in a path argument fail
+    /// closed instead of being silently stripped into a look-alike path.
+    #[test]
+    fn path_arguments_with_format_characters_fail_closed() {
+        let root = fixture("unicode-format");
+        let policy = root.join("policy.yaml");
+        std::fs::write(&policy, b"version: 1").unwrap();
+        let protected = canonical_protected_paths(&[policy.to_string_lossy().into_owned()]);
+
+        for (label, mark) in [
+            ("zero-width-space", '\u{200b}'),
+            ("zero-width-non-joiner", '\u{200c}'),
+            ("zero-width-joiner", '\u{200d}'),
+            ("bidi-embedding", '\u{202a}'),
+            ("right-to-left-override", '\u{202e}'),
+            ("first-strong-isolate", '\u{2068}'),
+            ("pop-directional-isolate", '\u{2069}'),
+            ("word-joiner", '\u{2060}'),
+            ("soft-hyphen", '\u{00ad}'),
+            ("byte-order-mark", '\u{feff}'),
+            ("tag-character", '\u{e0041}'),
+            ("tab", '\t'),
+            ("carriage-return", '\r'),
+        ] {
+            let value = format!("/tmp/data/po{mark}licy.txt");
+            assert!(
+                validate_path_argument(&value).is_err(),
+                "{label}: validator accepted {value:?}"
+            );
+            assert!(
+                self_protect(&json!({"path": value}), &protected, "read_text_file"),
+                "{label}: read accepted {value:?}"
+            );
+            assert!(
+                self_protect(&json!({"path": value}), &protected, "write_file"),
+                "{label}: write accepted {value:?}"
+            );
+            assert!(
+                self_protect(
+                    &json!({"uri": format!("file://{value}")}),
+                    &protected,
+                    "resources/read"
+                ),
+                "{label}: resources/read accepted {value:?}"
+            );
+        }
+        // Ordinary text that only happens to contain a zero-width mark is not
+        // a path argument and stays allowed.
+        assert!(!self_protect(
+            &json!({"message": "he\u{200b}llo"}),
+            &protected,
+            "echo"
         ));
         std::fs::remove_dir_all(&root).unwrap();
     }
