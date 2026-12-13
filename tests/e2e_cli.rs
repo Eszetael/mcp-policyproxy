@@ -412,11 +412,29 @@ fn wrap_registers_state_across_directories() {
     let registry: Value =
         serde_json::from_slice(&fs::read(state.join("registry.json")).unwrap()).unwrap();
     let paths = registry["paths"].as_array().unwrap();
+    // Registry entries may be stored in canonical form (macOS `/var` ->
+    // `/private/var`) while `expected` uses the temp path spelling; compare
+    // canonicalized, separator-unified paths. Windows also exposes 8.3
+    // aliases (`RUNNER~1`) that only canonicalization expands.
+    let canonical_text = |path: &Path| {
+        std::fs::canonicalize(path)
+            .unwrap_or_else(|_| path.to_path_buf())
+            .to_string_lossy()
+            .replace('\\', "/")
+    };
+    let stored = paths
+        .iter()
+        .filter_map(Value::as_str)
+        .map(|entry| {
+            std::fs::canonicalize(entry)
+                .map(|path| path.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| entry.replace('\\', "/"))
+        })
+        .collect::<Vec<_>>();
     for path in expected {
+        let wanted = canonical_text(&path);
         assert!(
-            paths
-                .iter()
-                .any(|entry| entry.as_str() == Some(&path.to_string_lossy())),
+            stored.contains(&wanted),
             "missing {} in registry: {paths:?}",
             path.display()
         );

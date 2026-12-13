@@ -362,12 +362,15 @@ fn peer_client_state_is_protected_from_another_proxy() {
         policy_a.clone(),
     );
     for target in [&policy_b, &env_b, &lock_b] {
+        // The protected set stores canonical paths; Windows may expand 8.3
+        // aliases (`RUNNER~1`) and macOS `/var` -> `/private/var`, so compare
+        // the file name here and rely on `self_protect` below for the path.
         assert!(
             proxy
                 .protected
                 .files
                 .iter()
-                .any(|path| path.ends_with(&target.to_string_lossy().replace('\\', "/"))),
+                .any(|path| Path::new(path).file_name() == target.file_name()),
             "peer state not protected: {}",
             target.display()
         );
@@ -464,12 +467,15 @@ fn registry_protects_managed_state_across_working_directories() {
         policy_a,
     );
     for peer in [&policy_b, &env_b, &lock_b] {
+        // The protected set stores canonical paths (8.3 aliases on Windows,
+        // `/var` -> `/private/var` on macOS); compare the file name and let
+        // `self_protect` below prove the full path is covered.
         assert!(
             proxy
                 .protected
                 .files
                 .iter()
-                .any(|path| path.ends_with(&peer.to_string_lossy().replace('\\', "/"))),
+                .any(|path| Path::new(path).file_name() == peer.file_name()),
             "registry peer not protected: {}",
             peer.display()
         );
