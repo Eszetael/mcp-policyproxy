@@ -135,6 +135,14 @@ struct Harness {
 /// The protected files exist before `Proxy::new`, so they are canonicalized
 /// exactly like a real installation. `configure` may add server policy.
 fn harness(setup: impl FnOnce(&Path), configure: impl FnOnce(&mut ServerConfig, &Path)) -> Harness {
+    harness_with_protected(setup, configure, Vec::new())
+}
+
+fn harness_with_protected(
+    setup: impl FnOnce(&Path),
+    configure: impl FnOnce(&mut ServerConfig, &Path),
+    extra_protected: Vec<PathBuf>,
+) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_path_buf();
     setup(&root);
@@ -157,6 +165,7 @@ fn harness(setup: impl FnOnce(&Path), configure: impl FnOnce(&mut ServerConfig, 
         root.join("policy.yaml"),
         root.join(".config").join("mcp.json"),
     ];
+    config.protected_paths.extend(extra_protected);
     let proxy = Proxy::new(config, lockfile_for("mock"), root.join("policy.yaml"));
     Harness {
         _dir: dir,
@@ -407,4 +416,106 @@ async fn resource_reads_apply_resolved_path_constraints() {
         "{allowed_uri}: {response:?}"
     );
     assert_eq!(response["result"]["contents"][0]["text"], "public");
+}
+
+/// P0 (live re-test 5): `~//path`, `~///path`, `~/.//path` and `~/./path`
+/// must resolve under `$HOME`, like the upstream filesystem server does,
+/// instead of checking the absolute `/path`. Reads, writes and moves of a
+/// protected file through those spellings are denied before forwarding, and
+/// anchored `arg_constraints` expand `~//` the same way.
+#[tokio::test]
+async fn tilde_with_leading_separators_cannot_escape_home() {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return;
+    };
+    // A real file under HOME so the protected entry is canonicalized like a
+    // real installation; the directory is removed when the test ends.
+    let sandbox = match tempfile::Builder::new()
+        .prefix(".mcp-policyproxy-tilde-")
+        .tempdir_in(&home)
+    {
+        Ok(sandbox) => sandbox,
+        // A read-only HOME cannot host the fixture; nothing to exercise.
+        Err(_) => return,
+    };
+    let directory = sandbox
+        .path()
+        .file_name()
+        .expect("temp dir name")
+        .to_string_lossy()
+        .into_owned();
+    let protected_file = sandbox.path().join("policy.yaml");
+    fs::write(&protected_file, b"PROTECTED").unwrap();
+    fs::create_dir_all(sandbox.path().join("secret")).unwrap();
+    fs::write(sandbox.path().join("secret/k.txt"), b"TOPSECRET").unwrap();
+    fs::write(sandbox.path().join("notes.txt"), b"notes").unwrap();
+
+    let harness = harness_with_protected(base_setup, |_, _| {}, vec![protected_file.clone()]);
+    let file_variants = [
+        format!("~//{directory}/policy.yaml"),
+        format!("~///{directory}/policy.yaml"),
+        format!("~/./{directory}/policy.yaml"),
+        format!("~/.//{directory}/policy.yaml"),
+    ];
+    for variant in &file_variants {
+        let response = call(&harness.proxy, "read_text_file", json!({"path": variant})).await;
+        assert_denied(&response, &format!("read {variant}"), "self-protect");
+        let response = call(&harness.proxy, "write_file", json!({"path": variant})).await;
+        assert_denied(&response, &format!("write {variant}"), "self-protect");
+    }
+    for source in [
+        format!("~//{directory}"),
+        format!("~///{directory}"),
+        format!("~/.//{directory}"),
+        format!("~/./{directory}"),
+    ] {
+        let response = call(
+            &harness.proxy,
+            "move_file",
+            json!({"source": source, "destination": harness.root.join("moved")}),
+        )
+        .await;
+        assert_denied(&response, &format!("move {source}"), "self-protect");
+    }
+    assert!(
+        logged_calls(&harness.log).trim().is_empty(),
+        "denied ~ paths reached the upstream:\n{}",
+        logged_calls(&harness.log)
+    );
+    assert_eq!(
+        fs::read_to_string(&protected_file).unwrap(),
+        "PROTECTED",
+        "a denied write changed the protected file"
+    );
+    assert!(sandbox.path().exists(), "a denied move moved the directory");
+
+    // The same expansion feeds anchored path constraints.
+    let constrained = harness_with_protected(
+        base_setup,
+        |server, _| {
+            server.arg_constraints = vec![ArgConstraint {
+                tool: "read_text_file".into(),
+                pointer: "/path".into(),
+                deny_regex: format!("^{}/secret/", sandbox.path().display()),
+            }];
+        },
+        vec![protected_file],
+    );
+    for denied in [
+        format!("~//{directory}/secret/k.txt"),
+        format!("~///{directory}/secret/k.txt"),
+        format!("~/{directory}/secret/k.txt"),
+    ] {
+        let response = call(
+            &constrained.proxy,
+            "read_text_file",
+            json!({"path": denied}),
+        )
+        .await;
+        assert_denied(
+            &response,
+            &format!("constraint {denied}"),
+            "arguments denied by constraint",
+        );
+    }
 }

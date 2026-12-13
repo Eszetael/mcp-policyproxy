@@ -935,6 +935,10 @@ fn expand_home(path: &std::path::Path) -> std::path::PathBuf {
     if let Some(rest) = text.strip_prefix("~/")
         && let Some(home) = std::env::var_os("HOME")
     {
+        // Trim leading separators before joining: `Path::join` would replace
+        // `HOME` entirely for `~//x`, so `env_file: "~//secrets.json"` must
+        // mean `$HOME/secrets.json` rather than `/secrets.json`.
+        let rest = rest.trim_start_matches(['/', '\\']);
         return std::path::PathBuf::from(home).join(rest);
     }
     path.to_owned()
@@ -952,6 +956,24 @@ fn load_env_file(config: &ServerConfig) -> Result<HashMap<String, String>, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tilde_expansion_with_extra_separators_stays_under_home() {
+        let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+            return;
+        };
+        for variant in ["~//secrets.json", "~///secrets.json", "~/\\secrets.json"] {
+            let expanded = expand_home(std::path::Path::new(variant));
+            assert!(
+                expanded.starts_with(&home),
+                "{variant} expanded to {expanded:?}, outside {home:?}"
+            );
+        }
+        assert_eq!(
+            expand_home(std::path::Path::new("~//secrets.json")),
+            home.join("secrets.json")
+        );
+    }
 
     #[test]
     fn env_expansion_resolves_file_values_recursively_and_defaults() {

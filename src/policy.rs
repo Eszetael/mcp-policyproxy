@@ -84,6 +84,10 @@ fn constraint_bases(server: &ServerConfig) -> Vec<String> {
 fn constraint_path_candidates(value: &str, bases: &[String]) -> Result<Vec<String>, ()> {
     let expanded = expand_home(value);
     let path = PathBuf::from(&expanded);
+    // `C:foo`-style drive-relative paths are not anchored to any base.
+    if unanchored_windows_path(&path) {
+        return Err(());
+    }
     let mut candidates = Vec::new();
     push_unique(&mut candidates, &normalize_path(&expanded));
     let has_parent = path
@@ -266,6 +270,11 @@ fn selected_argument_hits(
     if contains_format_or_control(text) {
         return true;
     }
+    // A drive-relative Windows path has a prefix but no root; `Path::join`
+    // would replace the base root, so it cannot be resolved safely.
+    if unanchored_windows_path(Path::new(text)) {
+        return true;
+    }
     // Only `file:` is a URI scheme the proxy fully parses. Any other
     // `scheme://...` value is still evaluated as a filesystem path: an
     // upstream may resolve `a.b://../x` as the relative path `a.b:/../x`.
@@ -443,6 +452,25 @@ fn is_non_file_uri(value: &str) -> bool {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
         && rest.starts_with("//")
+}
+
+/// A Windows drive-relative or device path (`C:foo`, `\\?\...`) has a prefix
+/// but no root. `Path::join` silently replaces the base for such a component,
+/// so it cannot be attributed to a base root; callers fail closed instead of
+/// checking a path the server will resolve differently.
+fn unanchored_windows_path(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        !path.is_absolute()
+            && path
+                .components()
+                .any(|component| matches!(component, std::path::Component::Prefix(_)))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
 }
 
 fn candidate_path_hits(
@@ -954,6 +982,10 @@ fn expand_home(value: &str) -> String {
     if let Some(rest) = text.strip_prefix("~/")
         && let Some(home) = std::env::var_os("HOME")
     {
+        // `Path::join` replaces the base when the remainder is absolute:
+        // `~//x` must mean `$HOME/x`, never the filesystem path `/x` that the
+        // proxy would then check instead of the path the server resolves.
+        let rest = rest.trim_start_matches(['/', '\\']);
         return PathBuf::from(home)
             .join(rest)
             .to_string_lossy()
@@ -2348,5 +2380,98 @@ mod tests {
             ));
         }
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// `~//x` and its variants must resolve under `$HOME`, never to the
+    /// absolute path `/x` that `Path::join` would produce for a leading-slash
+    /// remainder. The same expansion feeds path constraints.
+    #[test]
+    fn tilde_with_leading_separators_stays_under_home() {
+        let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+            return;
+        };
+        let home_text = home.to_string_lossy().into_owned();
+        for variant in [
+            "~//.claude.json.bak",
+            "~///.claude.json.bak",
+            "~//x/y",
+            "~/.//.claude.json.bak",
+            "~/./.claude.json.bak",
+        ] {
+            let expanded = PathBuf::from(expand_home(variant));
+            assert!(
+                expanded.starts_with(&home),
+                "{variant} expanded to {expanded:?}, outside {home:?}"
+            );
+        }
+        assert_eq!(
+            expand_home("~//.claude.json.bak"),
+            expand_home("~/.claude.json.bak")
+        );
+
+        // No file under the real HOME is created: `canonical_protected_paths`
+        // keeps the absolute spelling for a path that does not exist yet.
+        let protected = canonical_protected_paths(&[
+            home.join(".claude.json.bak").to_string_lossy().into_owned(),
+            home.join(".config/mcp-policyproxy/registry.json")
+                .to_string_lossy()
+                .into_owned(),
+        ]);
+        for variant in [
+            "~//.claude.json.bak",
+            "~///.claude.json.bak",
+            "~/.//.claude.json.bak",
+            "~/./.claude.json.bak",
+        ] {
+            for tool in ["read_text_file", "write_file"] {
+                assert!(
+                    self_protect(&json!({"path": variant}), &protected, tool),
+                    "{tool} accepted {variant:?}"
+                );
+            }
+        }
+        for source in [
+            "~//.config",
+            "~///.config",
+            "~//.config/mcp-policyproxy",
+            "~/.//.config",
+        ] {
+            assert!(
+                self_protect(
+                    &json!({"source": source, "destination": "/tmp/moved"}),
+                    &protected,
+                    "move_file"
+                ),
+                "move_file accepted source {source:?}"
+            );
+        }
+        // Ordinary files under HOME stay usable.
+        assert!(!self_protect(
+            &json!({"path": "~//notes.txt"}),
+            &protected,
+            "read_text_file"
+        ));
+
+        // `arg_constraints` expand the same way: an anchored rule matches
+        // `~//s2/secret/...`, not only the plain `~/` spelling.
+        let server = ServerConfig {
+            arg_constraints: vec![crate::config::ArgConstraint {
+                tool: "read_file".into(),
+                pointer: "/path".into(),
+                deny_regex: format!("^{home_text}/s2/secret/"),
+            }],
+            ..ServerConfig::default()
+        };
+        for denied in ["~//s2/secret/k.txt", "~/s2/secret/k.txt"] {
+            assert!(
+                !constraints_allow(&server, "read_file", &json!({"path": denied})),
+                "constraint accepted {denied:?}"
+            );
+        }
+        assert!(constraints_allow(
+            &server,
+            "read_file",
+            &json!({"path": "~//s2/public/k.txt"})
+        ));
     }
 }

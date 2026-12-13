@@ -19,6 +19,12 @@ items.
 
 ### Fixed
 
+- `~//path`, `~///path`, `~/./path` and `~/.//path` now resolve under `$HOME`
+  instead of the absolute `/path` that `Path::join` produced for a
+  leading-slash remainder. The old spelling let a model read, overwrite or
+  move the policy, client config/backups and state root through a real
+  `server-filesystem` and also skipped anchored `arg_constraints`. `env_file`
+  tilde expansion in `upstream` had the same bug and is fixed too.
 - The self-protect tripwire now validates exactly the bytes it forwards and
   never rewrites a path for the check. Unicode spellings (NFC/NFD/NFKC/NFKD)
   are matched as additional candidates, and a path argument whose
