@@ -19,6 +19,15 @@ items.
 
 ### Fixed
 
+- Cross-platform path protection: Windows now accepts native `\` separators in
+  path arguments (validated and matched exactly, with `/` unified for
+  comparison) instead of rejecting every real Windows path, while duplicate
+  separators, `.` segments, encoded separators, verbatim/UNC and rooted
+  drive-relative spellings still fail closed; path constraints match both
+  separator conventions. Protected paths resolve through the deepest existing
+  ancestor, so macOS `/var` → `/private/var` state roots and not-yet-created
+  leaves map onto the canonical protected tree. Regression tests build paths
+  with `PathBuf`/`Url::from_file_path` instead of hard-coded POSIX strings.
 - `~//path`, `~///path`, `~/./path` and `~/.//path` now resolve under `$HOME`
   instead of the absolute `/path` that `Path::join` produced for a
   leading-slash remainder. The old spelling let a model read, overwrite or

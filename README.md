@@ -250,8 +250,9 @@ merged catalog is pinned/verified, so page 2+ tools cannot appear unverified.
 A `resources/read` URI that matches a pinned `uriTemplate` is served through
 the normal policy/DLP/taint path. File-backed (`file:`) URIs go through the
 same strict path validator as tool arguments: controls (TAB/CR/NUL), leading
-or trailing whitespace, backslashes, encoded separators/dots, non-local hosts,
-query/fragment and non-round-tripping paths are rejected. The normalized path
+or trailing whitespace, backslashes on Unix, encoded separators/dots, non-local
+hosts, query/fragment and non-round-tripping paths are rejected (Windows
+accepts its native `\` separator). The normalized path
 is then checked against self-protect plus the path side of the server policy:
 `deny_tools` patterns that deny the equivalent read tools and every
 `arg_constraints` deny regex apply to file resources too. Unpinned, added or changed surfaces are
@@ -279,9 +280,13 @@ Calls are checked only for arguments that are paths: a path-like key (`path`,
 path/file/uri description), or a value that is itself path-shaped. Ordinary
 text such as `"settings.json"` or `"policy.yaml"` in a message is left alone.
 Every candidate goes through one strict path/URI validator: controls
-(TAB/CR/NUL), leading/trailing whitespace, backslashes, encoded separators or
-dots (including double encoding), non-local `file:` hosts, query/fragment and
-paths that do not round-trip are rejected. The check never rewrites the value
+(TAB/CR/NUL), leading/trailing whitespace, backslashes on Unix, encoded
+separators or dots (including double encoding), non-local `file:` hosts,
+query/fragment and paths that do not round-trip are rejected. On Windows the
+native `\` separator is accepted (and unified with `/` for matching), while
+duplicate separators, `.` segments, encoded separators, verbatim/UNC spellings
+and rooted or drive-relative paths without a drive letter fail closed. The
+check never rewrites the value
 it is about to forward: the raw bytes are validated and matched, and
 NFC/NFD/NFKC/NFKD spellings are matched as additional candidates. A path
 argument whose normalization would change its component structure (fullwidth
@@ -395,6 +400,15 @@ high-confidence credentials. Known limitations:
   but a bare ambiguous filename (`secrets.json`) in an unknown working
   directory is not matched; file-resource `deny_tools` mapping recognizes
   common read-tool names.
+- Windows path handling uses the native `\` separator (both `/` and `\` are
+  accepted and unified for matching), but rooted or drive-relative spellings
+  without a drive letter (`\foo`, `C:foo`), verbatim `\\?\` paths and UNC
+  `\\server\share` arguments are rejected as ambiguous. Path constraints match
+  both separator conventions on Windows.
+- macOS canonicalization resolves symlinked ancestors (`/var` →
+  `/private/var`), so protected paths and state roots are compared on their
+  real location; a path reached through an unresolved symlink chain that does
+  not exist at all cannot be attributed and is not matched.
 - Upstream servers run with your user privileges. The proxy scrubs the child
   environment and isolates Unix process groups, but it does not use containers,
   seccomp or a separate UID.

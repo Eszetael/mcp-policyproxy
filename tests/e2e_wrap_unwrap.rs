@@ -367,7 +367,7 @@ fn peer_client_state_is_protected_from_another_proxy() {
                 .protected
                 .files
                 .iter()
-                .any(|path| path.ends_with(&target.to_string_lossy().to_string())),
+                .any(|path| path.ends_with(&target.to_string_lossy().replace('\\', "/"))),
             "peer state not protected: {}",
             target.display()
         );
@@ -469,7 +469,7 @@ fn registry_protects_managed_state_across_working_directories() {
                 .protected
                 .files
                 .iter()
-                .any(|path| path.ends_with(&peer.to_string_lossy().to_string())),
+                .any(|path| path.ends_with(&peer.to_string_lossy().replace('\\', "/"))),
             "registry peer not protected: {}",
             peer.display()
         );

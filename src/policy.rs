@@ -43,11 +43,10 @@ pub fn constraints_allow(server: &ServerConfig, tool: &str, arguments: &Value) -
             else {
                 return false;
             };
-            if candidates.iter().any(|candidate| {
-                decoded_candidates(candidate)
-                    .iter()
-                    .any(|candidate| re.is_match(candidate))
-            }) {
+            if candidates
+                .iter()
+                .any(|candidate| constraint_regex_matches(&re, candidate))
+            {
                 return false;
             }
             continue;
@@ -115,19 +114,27 @@ fn constraint_path_candidates(value: &str, bases: &[String]) -> Result<Vec<Strin
 }
 
 fn collect_resolved_candidates(path: &Path, candidates: &mut Vec<String>) {
-    if let Ok(canonical) = std::fs::canonicalize(path) {
+    if let Some(canonical) = canonical_with_missing_leaf(path) {
         push_unique(candidates, &normalize_path(&canonical.to_string_lossy()));
-    }
-    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
-        && let Ok(canonical_parent) = std::fs::canonicalize(parent)
-    {
-        push_unique(
-            candidates,
-            &normalize_path(&canonical_parent.join(name).to_string_lossy()),
-        );
     }
     let lexical = normalize_path(&lexical_normalize(path).to_string_lossy());
     push_unique(candidates, &lexical);
+}
+
+/// Match a path constraint against one candidate in every separator spelling.
+/// Candidates use `/`; on Windows a rule written with native `\` separators
+/// must still match, and vice versa.
+fn constraint_regex_matches(regex: &regex::Regex, candidate: &str) -> bool {
+    if decoded_candidates(candidate)
+        .iter()
+        .any(|candidate| regex.is_match(candidate))
+    {
+        return true;
+    }
+    cfg!(windows)
+        && decoded_candidates(&candidate.replace('/', "\\"))
+            .iter()
+            .any(|candidate| regex.is_match(candidate))
 }
 
 fn constraint_targets_path(constraint: &crate::config::ArgConstraint, tool: &str) -> bool {
@@ -454,17 +461,19 @@ fn is_non_file_uri(value: &str) -> bool {
         && rest.starts_with("//")
 }
 
-/// A Windows drive-relative or device path (`C:foo`, `\\?\...`) has a prefix
-/// but no root. `Path::join` silently replaces the base for such a component,
-/// so it cannot be attributed to a base root; callers fail closed instead of
+/// A Windows drive-relative or device path (`C:foo`, `\\?\...`) or a rooted
+/// path without a drive (`\foo`) is not anchored to any base. `Path::join`
+/// silently replaces the base (or its drive) for such a component, so it
+/// cannot be attributed to a base root; callers fail closed instead of
 /// checking a path the server will resolve differently.
 fn unanchored_windows_path(path: &Path) -> bool {
     #[cfg(windows)]
     {
         !path.is_absolute()
-            && path
-                .components()
-                .any(|component| matches!(component, std::path::Component::Prefix(_)))
+            && (path.has_root()
+                || path
+                    .components()
+                    .any(|component| matches!(component, std::path::Component::Prefix(_))))
     }
     #[cfg(not(windows))]
     {
@@ -651,12 +660,14 @@ pub fn normalize_file_uri(value: &str) -> Option<String> {
 }
 
 /// The single strict path/URI validator shared by tools, `resources/read` and
-/// `arg_constraints`. It returns a normalized path string (still relative or
+/// `arg_constraints`. It returns the validated path string (still relative or
 /// absolute as given) or an error. Everything suspicious fails closed:
 /// ASCII/C1 controls (TAB, CR, NUL, ...), leading/trailing whitespace,
-/// backslashes, encoded separators/dots (single or double encoded),
+/// backslashes on Unix, encoded separators/dots (single or double encoded),
 /// non-local `file:` hosts, query/fragment on file URIs, non-path URI schemes
-/// and any path that is changed by slash/dot normalization.
+/// and any path that is changed by slash/dot normalization. On Windows the
+/// native `\` separator is accepted instead of being rejected; duplicate
+/// separators and `.` segments stay rejected there too.
 pub fn validate_path_argument(value: &str) -> Result<String, String> {
     // Reject Unicode format/control characters on the raw value: NFKC and the
     // invisible-character strip would otherwise turn `po\u{200d}licy.yaml`
@@ -674,7 +685,12 @@ pub fn validate_path_argument(value: &str) -> Result<String, String> {
     if value.trim() != value {
         return Err("path has leading or trailing whitespace".into());
     }
-    if value.chars().any(|c| c.is_control() || c == '\u{7f}') || value.contains('\\') {
+    // A backslash is the native separator on Windows; on Unix it is a literal
+    // filename byte that servers commonly interpret as a separator, so it
+    // stays rejected there.
+    if value.chars().any(|c| c.is_control() || c == '\u{7f}')
+        || (!cfg!(windows) && value.contains('\\'))
+    {
         return Err("path contains control characters or backslash".into());
     }
     reject_encoded_separators(value)?;
@@ -761,16 +777,26 @@ fn finish_path(path: String) -> Result<String, String> {
     if path.is_empty()
         || path.trim() != path
         || path.chars().any(|c| c.is_control() || c == '\u{7f}')
-        || path.contains('\\')
     {
         return Err("path contains control characters or whitespace".into());
     }
-    if path.starts_with("//") || path.contains("//") {
+    if !cfg!(windows) && path.contains('\\') {
+        return Err("path contains a backslash".into());
+    }
+    // Compare with separators unified: on Windows `C:\a\b` and `C:/a/b` are
+    // the same path, while duplicate separators and `.` segments are still
+    // rejected on both platforms. The original bytes are returned unchanged
+    // so the check and the forwarded argument stay identical.
+    let unified = if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path.clone()
+    };
+    if unified.starts_with("//") || unified.contains("//") {
         return Err("path contains a double separator".into());
     }
-    // Round-trip check: slash/dot cleanup must be a no-op. Anything that the
-    // server could interpret differently (`/./`, `//`) is rejected.
-    if normalize_path(&path) != path {
+    // Round-trip check: slash/dot cleanup must be a no-op on the unified form.
+    if normalize_path(&unified) != unified {
         return Err("path does not round-trip through normalization".into());
     }
     Ok(path)
@@ -942,23 +968,41 @@ fn normalized_candidates(value: &str) -> Vec<String> {
         }
     };
     let mut candidates = Vec::new();
-    if let Ok(canonical) = std::fs::canonicalize(&absolute) {
+    if let Some(canonical) = canonical_with_missing_leaf(&absolute) {
         push_unique(
             &mut candidates,
             &normalize_path(&canonical.to_string_lossy()),
         );
     }
-    if let (Some(parent), Some(name)) = (absolute.parent(), absolute.file_name())
-        && let Ok(canonical_parent) = std::fs::canonicalize(parent)
-    {
-        push_unique(
-            &mut candidates,
-            &normalize_path(&canonical_parent.join(name).to_string_lossy()),
-        );
-    }
     let lexical = lexical_normalize(&absolute);
     push_unique(&mut candidates, &normalize_path(&lexical.to_string_lossy()));
     candidates
+}
+
+/// Canonicalize a path, resolving the deepest existing ancestor when the leaf
+/// or some intermediate components do not exist yet. `std::fs::canonicalize`
+/// fails for a not-yet-created protected file, and on macOS `/var` is a
+/// symlink to `/private/var` (a protected state root reached through `/var/...`
+/// must still map onto the canonical tree). Returns `None` only when no
+/// ancestor resolves.
+fn canonical_with_missing_leaf(path: &Path) -> Option<PathBuf> {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return Some(canonical);
+    }
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut current = path;
+    loop {
+        let parent = current.parent()?;
+        suffix.push(current.file_name()?.to_os_string());
+        if let Ok(canonical) = std::fs::canonicalize(parent) {
+            let mut resolved = canonical;
+            for component in suffix.iter().rev() {
+                resolved.push(component);
+            }
+            return Some(resolved);
+        }
+        current = parent;
+    }
 }
 
 fn lexical_normalize(path: &std::path::Path) -> PathBuf {
@@ -1044,7 +1088,7 @@ impl ProtectedPaths {
                 .map(|cwd| cwd.join(root))
                 .unwrap_or_else(|_| root.to_path_buf())
         };
-        let canonical = std::fs::canonicalize(&absolute).unwrap_or(absolute);
+        let canonical = canonical_with_missing_leaf(&absolute).unwrap_or_else(|| absolute.clone());
         let canonical = lexical_normalize(&canonical);
         let text = normalize_path(&canonical.to_string_lossy());
         push_unique(&mut self.roots, &text);
@@ -1075,7 +1119,7 @@ pub fn canonical_protected_paths(paths: &[String]) -> ProtectedPaths {
                 .map(|cwd| cwd.join(&path))
                 .unwrap_or(path.clone())
         };
-        let canonical = std::fs::canonicalize(&absolute).unwrap_or(absolute);
+        let canonical = canonical_with_missing_leaf(&absolute).unwrap_or_else(|| absolute.clone());
         let canonical = lexical_normalize(&canonical);
         push_unique(
             &mut protected.files,
@@ -1352,11 +1396,10 @@ pub fn resource_path_allowed(server: &ServerConfig, path: &str) -> bool {
         let Ok(regex) = regex::Regex::new(&constraint.deny_regex) else {
             return false;
         };
-        if candidates.iter().any(|candidate| {
-            decoded_candidates(candidate)
-                .iter()
-                .any(|candidate| regex.is_match(candidate))
-        }) {
+        if candidates
+            .iter()
+            .any(|candidate| constraint_regex_matches(&regex, candidate))
+        {
             return false;
         }
     }
@@ -1431,6 +1474,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("other")).unwrap();
         root
+    }
+
+    /// Path with `/` separators on every platform, for regexes and comparisons.
+    fn slash_path(path: &Path) -> String {
+        path.to_string_lossy().replace('\\', "/")
     }
 
     #[test]
@@ -1527,7 +1575,11 @@ mod tests {
         if std::env::var_os("HOME").is_some() {
             assert!(paths.iter().any(|path| path.ends_with(".claude.json")));
             assert!(paths.iter().any(|path| path.ends_with(".claude.json.bak")));
-            assert!(paths.iter().any(|path| path.ends_with(".cursor/mcp.json")));
+            assert!(
+                paths
+                    .iter()
+                    .any(|path| Path::new(path).ends_with(".cursor/mcp.json"))
+            );
             let protected = canonical_protected_paths(&paths);
             for target in ["~/.claude.json", "~/.claude.json.bak", "~/.cursor/mcp.json"] {
                 assert!(
@@ -1625,16 +1677,18 @@ mod tests {
     #[test]
     fn file_resources_apply_tool_denies_and_arg_constraints() {
         let directory = fixture("resources");
+        let env = directory.join("data/.env").to_string_lossy().into_owned();
+        let report = directory
+            .join("data/report.txt")
+            .to_string_lossy()
+            .into_owned();
         let server = ServerConfig {
             deny_tools: vec!["read_*".into()],
             ..ServerConfig::default()
         };
-        assert!(!resource_path_allowed(&server, "/home/user/data/.env"));
+        assert!(!resource_path_allowed(&server, &env));
         let allowed_server = ServerConfig::default();
-        assert!(resource_path_allowed(
-            &allowed_server,
-            "/home/user/data/report.txt"
-        ));
+        assert!(resource_path_allowed(&allowed_server, &report));
         let constrained = ServerConfig {
             arg_constraints: vec![crate::config::ArgConstraint {
                 tool: "read_text_file".into(),
@@ -1643,10 +1697,10 @@ mod tests {
             }],
             ..ServerConfig::default()
         };
-        assert!(!resource_path_allowed(&constrained, "/home/user/data/.env"));
+        assert!(!resource_path_allowed(&constrained, &env));
         assert!(resource_path_allowed(
             &constrained,
-            "/home/user/data/.env.txt"
+            &directory.join("data/.env.txt").to_string_lossy()
         ));
         std::fs::remove_dir_all(&directory).unwrap();
     }
@@ -1663,7 +1717,11 @@ mod tests {
         let directories = managed_state_directories(&cc1);
         assert!(directories.iter().any(|dir| dir == &cc2), "{directories:?}");
         let paths = managed_peer_paths(&cc2);
-        assert!(paths.iter().any(|path| path.ends_with("cc2/policy.yaml")));
+        assert!(
+            paths
+                .iter()
+                .any(|path| Path::new(path).ends_with("cc2/policy.yaml"))
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -1674,11 +1732,16 @@ mod tests {
         std::fs::write(&policy, b"version: 1").unwrap();
         let protected = canonical_protected_paths(&[policy.to_string_lossy().into_owned()]);
         let path = policy.to_string_lossy().into_owned();
+        // Build URIs through the `url` crate: naive `file://{path}` string
+        // concatenation is not a valid URI for a Windows drive path.
+        let file_uri = url::Url::from_file_path(&policy)
+            .expect("local absolute path")
+            .to_string();
         let tab = path.replace("policy.yaml", "pol\tlicy.yaml");
         let cr = path.replace("policy.yaml", "pol\rlicy.yaml");
         let backslash = path.replace('/', "\\");
         let dotdot_backslash = format!("{}/x\\..\\policy.yaml", root.display());
-        let variants = vec![
+        let mut variants = vec![
             format!("{path}\t"),
             format!("\t{path}"),
             format!("{path}\r"),
@@ -1687,20 +1750,36 @@ mod tests {
             format!("{path}\0"),
             tab,
             cr,
-            backslash,
-            dotdot_backslash,
-            format!("file://{path}?x=1"),
-            format!("file://{path}#frag"),
-            format!("file://localhost{path}?x"),
-            format!("file://{path}%2e"),
-            format!("file://{}", path.replace('/', "%2f")),
-            format!("file://{}", path.replace('.', "%2e")),
-            format!("file://{}", path.replace('.', "%252e")),
-            format!("file://{path}%00"),
+            format!("{file_uri}?x=1"),
+            format!("{file_uri}#frag"),
+            format!("{file_uri}%2e"),
+            format!("{file_uri}%2f"),
+            format!("{file_uri}%5c"),
+            format!("{file_uri}%252e"),
+            format!("{file_uri}%00"),
+            file_uri.replace('.', "%2e"),
+            file_uri.replace('.', "%252e"),
             "file://evil.example/tmp/policy.yaml".to_string(),
             "file:///tmp/a/./policy.yaml".to_string(),
             "file:///tmp//policy.yaml".to_string(),
         ];
+        if cfg!(windows) {
+            // A backslash is the native separator on Windows: both spellings
+            // are legitimate and the `..` form must still resolve to (and be
+            // denied as) the protected file, not be rejected as malformed.
+            assert!(validate_path_argument(&backslash).is_ok(), "{backslash:?}");
+            assert!(validate_path_argument(&dotdot_backslash).is_ok());
+            assert!(self_protect(
+                &json!({"path": dotdot_backslash}),
+                &protected,
+                "read_text_file"
+            ));
+        } else {
+            // On Unix a backslash is a literal byte servers often treat as a
+            // separator, so it is rejected outright.
+            variants.push(backslash);
+            variants.push(dotdot_backslash);
+        }
         for value in &variants {
             assert!(
                 validate_path_argument(value).is_err(),
@@ -1722,11 +1801,12 @@ mod tests {
         // Safe forms still normalize and protect.
         assert!(validate_path_argument(&path).is_ok());
         assert!(!is_file_uri("ééé"));
-        for value in [
-            format!("file://{path}"),
-            format!("file://localhost{path}"),
-            format!("file:{path}"),
-        ] {
+        let localhost_uri = file_uri.replacen("file://", "file://localhost", 1);
+        let opaque_uri = format!(
+            "file:{}",
+            file_uri.strip_prefix("file://").unwrap_or(&file_uri)
+        );
+        for value in [file_uri.clone(), localhost_uri, opaque_uri] {
             assert!(validate_path_argument(&value).is_ok(), "{value:?}");
             assert!(self_protect(
                 &json!({"uri": value}),
@@ -1795,6 +1875,12 @@ mod tests {
 
     #[test]
     fn path_constraints_reject_invalid_paths_and_allow_normal_ones() {
+        let directory = fixture("constraint-basic");
+        let env = directory.join("data/.env").to_string_lossy().into_owned();
+        let report = directory
+            .join("data/report.txt")
+            .to_string_lossy()
+            .into_owned();
         let server = ServerConfig {
             arg_constraints: vec![crate::config::ArgConstraint {
                 tool: "read_text_file".into(),
@@ -1806,18 +1892,19 @@ mod tests {
         assert!(!constraints_allow(
             &server,
             "read_text_file",
-            &json!({"path": "/tmp/data/.env\t"})
+            &json!({"path": format!("{env}\t")})
         ));
         assert!(!constraints_allow(
             &server,
             "read_text_file",
-            &json!({"path": "/tmp/data/.env"})
+            &json!({"path": env})
         ));
         assert!(constraints_allow(
             &server,
             "read_text_file",
-            &json!({"path": "/tmp/data/report.txt"})
+            &json!({"path": report})
         ));
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]
@@ -1834,7 +1921,7 @@ mod tests {
         assert!(
             registered
                 .iter()
-                .any(|path| path.ends_with("other/policy-other.env.json"))
+                .any(|path| Path::new(path).ends_with("other/policy-other.env.json"))
         );
         let protected = canonical_protected_paths(&registered);
         assert!(self_protect(
@@ -2200,14 +2287,22 @@ mod tests {
         ]);
         let bases = vec![root.to_string_lossy().into_owned()];
 
-        for value in [
+        let mut relative_schemes = vec![
             "a.b://../.claude.json.bak",
             "a-b://../.claude.json.bak",
             "a+b://../.claude.json.bak",
-            "x://../.claude.json.bak",
             "a.b://..//.claude.json.bak",
             "a.b:///../.claude.json.bak",
-        ] {
+        ];
+        let mut move_schemes = vec!["a.b://../.cursor"];
+        // A single-letter scheme (`x:`) is a Windows drive path, not a
+        // relative filesystem path, so the relative-resolution property does
+        // not exist there (the drive is not part of the protected tree).
+        if !cfg!(windows) {
+            relative_schemes.push("x://../.claude.json.bak");
+            move_schemes.push("x://../.cursor");
+        }
+        for value in relative_schemes {
             for tool in ["read_text_file", "write_file"] {
                 assert!(
                     self_protect_with_bases(&json!({"path": value}), &protected, tool, &bases),
@@ -2224,7 +2319,7 @@ mod tests {
                 "resources/read accepted fake scheme {value:?}"
             );
         }
-        for value in ["a.b://../.cursor", "x://../.cursor"] {
+        for value in move_schemes {
             assert!(
                 self_protect_with_bases(
                     &json!({"source": value, "destination": format!("{}/moved", root.display())}),
@@ -2302,7 +2397,7 @@ mod tests {
         std::fs::create_dir_all(root.join("s2/public")).unwrap();
         std::fs::write(root.join("s2/secret/k.txt"), b"TOPSECRET").unwrap();
         std::fs::write(root.join("s2/public/k.txt"), b"public").unwrap();
-        let secret_rule = format!("{}/s2/secret/", root.display());
+        let secret_rule = format!("{}/s2/secret/", slash_path(&root));
         let server = ServerConfig {
             cwd: Some(root.clone()),
             arg_constraints: vec![crate::config::ArgConstraint {
@@ -2379,6 +2474,42 @@ mod tests {
                 &json!({"path": format!("{}/s2/link/k.txt", root.display())})
             ));
         }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A protected root is matched through a symlinked ancestor even when the
+    /// leaf does not exist yet. This is the macOS `/var` -> `/private/var`
+    /// case (and a symlinked state directory), where `canonicalize` succeeds
+    /// only for the existing prefix.
+    #[cfg(unix)]
+    #[test]
+    fn protected_root_matches_missing_leaves_through_symlinked_ancestors() {
+        let root = fixture("symlink-root");
+        let real = root.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let mut protected = ProtectedPaths::default();
+        protected.protect_root(&link);
+
+        let hidden = link.join("state/secrets.json");
+        assert!(
+            self_protect(&json!({"path": hidden}), &protected, "read_file"),
+            "missing leaf through a symlinked root was not protected"
+        );
+        assert!(
+            self_protect(
+                &json!({"path": real.join("state/secrets.json")}),
+                &protected,
+                "read_file"
+            ),
+            "canonical spelling of the missing leaf was not protected"
+        );
+        assert!(!self_protect(
+            &json!({"path": root.join("outside/notes.txt")}),
+            &protected,
+            "read_file"
+        ));
         std::fs::remove_dir_all(&root).unwrap();
     }
 
