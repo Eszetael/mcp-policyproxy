@@ -298,10 +298,17 @@ async fn unicode_equivalent_names_cannot_read_write_move_or_read_resources() {
         "SECRET"
     );
     assert!(!root.join("moved").exists(), "a denied move was executed");
-    assert!(
-        !nfd_directory.exists(),
-        "an NFD alias directory was created"
-    );
+    // APFS treats NFC and NFD spellings as the same directory entry, so the
+    // NFD spelling exists by definition on macOS. Assert that no *separate*
+    // alias object was created: if the spelling is visible, both spellings
+    // must resolve to the same directory.
+    if nfd_directory.exists() {
+        assert_eq!(
+            fs::canonicalize(&nfd_directory).ok(),
+            fs::canonicalize(root.join(DIRECTORY)).ok(),
+            "an NFD alias directory was created"
+        );
+    }
 }
 
 /// Ordinary Unicode names outside the protected set keep working, including
