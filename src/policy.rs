@@ -31,17 +31,23 @@ pub fn constraints_allow(server: &ServerConfig, tool: &str, arguments: &Value) -
         let Ok(re) = regex::Regex::new(&constraint.deny_regex) else {
             return false;
         };
-        // Path-shaped constraints go through the same strict validator as
-        // tools/resources, so control chars, whitespace tricks, backslashes
-        // and encoded separators fail closed instead of skipping the regex.
+        // Path-shaped constraints are evaluated on every spelling the
+        // upstream may resolve: the raw argument, the lexically cleaned path,
+        // canonicalized/realpath forms and each relative candidate root.
+        // A `..` that escapes every constrained root fails closed.
         if constraint_targets_path(constraint, tool) && constraint_value_is_path(&text) {
-            let Ok(normalized) = validate_path_argument(&text) else {
+            if validate_path_argument(&text).is_err() {
+                return false;
+            }
+            let Ok(candidates) = constraint_path_candidates(&text, &constraint_bases(server))
+            else {
                 return false;
             };
-            if decoded_candidates(&normalized)
-                .iter()
-                .any(|candidate| re.is_match(candidate))
-            {
+            if candidates.iter().any(|candidate| {
+                decoded_candidates(candidate)
+                    .iter()
+                    .any(|candidate| re.is_match(candidate))
+            }) {
                 return false;
             }
             continue;
@@ -54,6 +60,70 @@ pub fn constraints_allow(server: &ServerConfig, tool: &str, arguments: &Value) -
         }
     }
     true
+}
+
+/// Roots a relative path constraint argument may resolve against: the
+/// upstream server's cwd/command roots, `$HOME` and the proxy cwd.
+fn constraint_bases(server: &ServerConfig) -> Vec<String> {
+    let mut bases = server_path_bases(server);
+    if let Some(home) = std::env::var_os("HOME") {
+        push_unique(
+            &mut bases,
+            &normalize_path(&PathBuf::from(home).to_string_lossy()),
+        );
+    }
+    if let Ok(current) = std::env::current_dir() {
+        push_unique(&mut bases, &normalize_path(&current.to_string_lossy()));
+    }
+    bases
+}
+
+/// Every path spelling a constraint regex must see. Returns `Err` when the
+/// value contains parent-directory components that leave every base root:
+/// such a path cannot be attributed to a constrained tree and fails closed.
+fn constraint_path_candidates(value: &str, bases: &[String]) -> Result<Vec<String>, ()> {
+    let expanded = expand_home(value);
+    let path = PathBuf::from(&expanded);
+    let mut candidates = Vec::new();
+    push_unique(&mut candidates, &normalize_path(&expanded));
+    let has_parent = path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir));
+    if path.is_absolute() {
+        collect_resolved_candidates(&path, &mut candidates);
+        return Ok(candidates);
+    }
+    let mut inside_any_base = false;
+    for base in bases {
+        let base_path = PathBuf::from(base);
+        let joined = base_path.join(&path);
+        collect_resolved_candidates(&joined, &mut candidates);
+        let lexical = normalize_path(&lexical_normalize(&joined).to_string_lossy());
+        if is_within(&lexical, base) {
+            inside_any_base = true;
+        }
+        push_unique(&mut candidates, &lexical);
+    }
+    if has_parent && !inside_any_base {
+        return Err(());
+    }
+    Ok(candidates)
+}
+
+fn collect_resolved_candidates(path: &Path, candidates: &mut Vec<String>) {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        push_unique(candidates, &normalize_path(&canonical.to_string_lossy()));
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(canonical_parent) = std::fs::canonicalize(parent)
+    {
+        push_unique(
+            candidates,
+            &normalize_path(&canonical_parent.join(name).to_string_lossy()),
+        );
+    }
+    let lexical = normalize_path(&lexical_normalize(path).to_string_lossy());
+    push_unique(candidates, &lexical);
 }
 
 fn constraint_targets_path(constraint: &crate::config::ArgConstraint, tool: &str) -> bool {
@@ -167,29 +237,121 @@ fn string_hits(
     check_dirs: bool,
 ) -> bool {
     let selected = key.is_some_and(|key| is_path_key(key) || schema_marks_path(schema, key));
-    // Fail closed on Unicode format/control characters (Cf/Cc) before the
-    // DLP normalization silently strips them: a zero-width joiner or bidi
-    // override can make two different byte strings render as the same path,
-    // so a path argument containing one is denied instead of being rewritten
-    // into a look-alike.
-    if (selected || looks_path_shaped(text)) && contains_format_or_control(text) {
+    if !selected && !looks_path_shaped(text) {
+        return false;
+    }
+    if selected {
+        return selected_argument_hits(text, protected, extra_bases, check_dirs);
+    }
+    // Ordinary prose, code, diffs and URLs may contain `//`, backslashes or
+    // URI-looking text. They are only denied when some spelling of the value
+    // actually resolves to protected state, never just for being path-shaped.
+    form_candidates_hit(text, protected, extra_bases, check_dirs)
+}
+
+/// A path-keyed or schema-path argument is exactly the string the upstream
+/// will open. It is validated as forwarded: no NFKC/NFC rewrite is used for
+/// the decision. Unicode-normalized spellings are checked as *additional*
+/// candidates, and a value whose normalization would change the path
+/// structure (separators or `.`/`..` components appearing or disappearing)
+/// fails closed because the proxy cannot know which bytes the server resolves.
+fn selected_argument_hits(
+    text: &str,
+    protected: &ProtectedPaths,
+    extra_bases: &[String],
+    check_dirs: bool,
+) -> bool {
+    // Zero-width/bidi/control/format characters make two different byte
+    // strings render as the same path; deny them on a real path argument.
+    if contains_format_or_control(text) {
         return true;
     }
-    let normalized = crate::dlp::normalize(text);
-    let path_shaped = looks_path_shaped(&normalized);
-    if !(selected || path_shaped) {
-        return false;
+    // Only `file:` is a URI scheme the proxy fully parses. Any other
+    // `scheme://...` value is still evaluated as a filesystem path: an
+    // upstream may resolve `a.b://../x` as the relative path `a.b:/../x`.
+    if is_non_file_uri(text) {
+        return form_candidates_hit(text, protected, extra_bases, check_dirs);
     }
-    // URLs are not filesystem paths; only `file:` URIs are.
-    if is_non_file_uri(&normalized) {
-        return false;
+    if normalization_changes_structure(text) {
+        return true;
     }
-    match validate_path_argument(&normalized) {
-        Ok(path) => candidate_path_hits(&path, protected, extra_bases, check_dirs),
-        // A path-looking argument that cannot be normalized safely is
-        // rejected instead of being forwarded to the server.
-        Err(_) => true,
+    let Ok(validated) = validate_path_argument(text) else {
+        // A path-looking value that cannot be validated fails closed instead
+        // of being forwarded unchecked.
+        return true;
+    };
+    if candidate_path_hits(&validated, protected, extra_bases, check_dirs) {
+        return true;
     }
+    // Normalized spellings of the decoded local path as well (covers
+    // `file://localhost/...` and percent-decoded forms).
+    if form_candidates_hit(&validated, protected, extra_bases, check_dirs) {
+        return true;
+    }
+    form_candidates_hit(text, protected, extra_bases, check_dirs)
+}
+
+/// Every spelling a value may take when an upstream normalizes it: the raw
+/// bytes, all four Unicode normalization forms and the DLP-normalized form
+/// (NFKC with invisible characters removed). Each is resolved and matched.
+fn form_candidates_hit(
+    value: &str,
+    protected: &ProtectedPaths,
+    extra_bases: &[String],
+    check_dirs: bool,
+) -> bool {
+    let mut seen: Vec<String> = Vec::new();
+    for candidate in [
+        value.to_owned(),
+        nfc_component(value),
+        nfd_component(value),
+        nfkc_component(value),
+        nfkd_component(value),
+        crate::dlp::normalize(value),
+    ] {
+        if seen.iter().any(|existing| existing == &candidate) {
+            continue;
+        }
+        if candidate_path_hits(&candidate, protected, extra_bases, check_dirs) {
+            return true;
+        }
+        seen.push(candidate);
+    }
+    false
+}
+
+/// True when NFC/NFD/NFKC/NFKD would change how the value splits into path
+/// components: a separator, an additional component or a `.`/`..` segment
+/// appears or disappears. Compatibility forms such as U+FF0F (fullwidth
+/// solidus), U+2100 (`a/c`) and U+2024 (one dot leader) are denied this way.
+fn normalization_changes_structure(value: &str) -> bool {
+    let raw = structural_components(value);
+    for normalize in [nfc_component, nfd_component, nfkc_component, nfkd_component] {
+        let normalized = structural_components(&normalize(value));
+        if normalized.len() != raw.len() {
+            return true;
+        }
+        if raw
+            .iter()
+            .zip(&normalized)
+            .any(|(raw, normalized)| is_dot_component(raw) != is_dot_component(normalized))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn structural_components(value: &str) -> Vec<String> {
+    value
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn is_dot_component(value: &str) -> bool {
+    value == "." || value == ".."
 }
 
 fn is_path_key(key: &str) -> bool {
@@ -289,6 +451,7 @@ fn candidate_path_hits(
     extra_bases: &[String],
     check_dirs: bool,
 ) -> bool {
+    let path = path.strip_prefix("file://").unwrap_or(path);
     let path = PathBuf::from(path);
     if path.is_absolute() {
         return path_hits(&path.to_string_lossy(), protected, check_dirs);
@@ -467,14 +630,16 @@ pub fn normalize_file_uri(value: &str) -> Option<String> {
 /// non-local `file:` hosts, query/fragment on file URIs, non-path URI schemes
 /// and any path that is changed by slash/dot normalization.
 pub fn validate_path_argument(value: &str) -> Result<String, String> {
-    // Reject Unicode format/control characters on the raw value: the DLP
-    // normalization below strips zero-width and bidi marks, which would
-    // otherwise turn `po\u{200d}licy.yaml` into `policy.yaml` silently.
+    // Reject Unicode format/control characters on the raw value: NFKC and the
+    // invisible-character strip would otherwise turn `po\u{200d}licy.yaml`
+    // into `policy.yaml` for the check only.
     if contains_format_or_control(value) {
         return Err("path contains Unicode format or control characters".into());
     }
-    let normalized = crate::dlp::normalize(value);
-    let value = normalized.as_str();
+    // The raw bytes are what will be forwarded, so they are validated as-is.
+    // Callers that want normalized look-alike checks must add those candidate
+    // forms explicitly (see `form_candidates_hit`); this function never
+    // rewrites the path it returns.
     if value.is_empty() {
         return Err("empty path".into());
     }
@@ -1146,14 +1311,20 @@ pub fn resource_path_allowed(server: &ServerConfig, path: &str) -> bool {
     {
         return false;
     }
+    // File resources get the same lexical/canonical candidate set as tool
+    // constraint arguments, so `..` and alias spellings cannot skip a rule.
+    let Ok(candidates) = constraint_path_candidates(&path, &constraint_bases(server)) else {
+        return false;
+    };
     for constraint in &server.arg_constraints {
         let Ok(regex) = regex::Regex::new(&constraint.deny_regex) else {
             return false;
         };
-        if decoded_candidates(&path)
-            .iter()
-            .any(|candidate| regex.is_match(candidate))
-        {
+        if candidates.iter().any(|candidate| {
+            decoded_candidates(candidate)
+                .iter()
+                .any(|candidate| regex.is_match(candidate))
+        }) {
             return false;
         }
     }
@@ -1861,6 +2032,321 @@ mod tests {
             &protected,
             "echo"
         ));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// P0-1: the proxy must evaluate exactly the bytes it forwards. A path
+    /// whose NFKC/NFC form changes its component structure (fullwidth solidus,
+    /// U+2100, one-dot leaders, fullwidth full stops) fails closed instead of
+    /// being normalized for the check only.
+    #[test]
+    fn check_and_forward_use_the_same_path_bytes() {
+        let root = fixture("check-forward");
+        let dot_claude = root.join(".claude.json.bak");
+        std::fs::write(&dot_claude, b"client config").unwrap();
+        let policy = root.join("policy.yaml");
+        std::fs::write(&policy, b"version: 1").unwrap();
+        let config_dir = root.join(".config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(config_dir.join("mcp.json"), b"{}").unwrap();
+        let protected = canonical_protected_paths(&[
+            dot_claude.to_string_lossy().into_owned(),
+            policy.to_string_lossy().into_owned(),
+            config_dir.join("mcp.json").to_string_lossy().into_owned(),
+        ]);
+        let bases = vec![root.to_string_lossy().into_owned()];
+
+        // The validator never rewrites the raw bytes for the decision.
+        let raw = format!("{}/q\u{ff0f}z/../.claude.json.bak", root.display());
+        assert_eq!(validate_path_argument(&raw).unwrap(), raw);
+
+        let variants = [
+            ("fullwidth-solidus", raw.clone()),
+            (
+                "nfkc-account-of",
+                format!("{}/a\u{2100}b/../.claude.json.bak", root.display()),
+            ),
+            (
+                "one-dot-leaders",
+                format!("{}/\u{2024}\u{2024}/../.claude.json.bak", root.display()),
+            ),
+            (
+                "fullwidth-full-stops",
+                format!("{}/q/\u{ff0e}\u{ff0e}/.claude.json.bak", root.display()),
+            ),
+            (
+                "relative-fullwidth-solidus",
+                "q\u{ff0f}z/../.claude.json.bak".to_string(),
+            ),
+        ];
+        for (label, path) in &variants {
+            for tool in ["read_text_file", "write_file"] {
+                assert!(
+                    self_protect_with_bases(&json!({"path": path}), &protected, tool, &bases),
+                    "{label}: {tool} accepted {path:?}"
+                );
+            }
+            assert!(
+                self_protect_with_bases(
+                    &json!({"uri": format!("file://{path}")}),
+                    &protected,
+                    "resources/read",
+                    &bases
+                ),
+                "{label}: resources/read accepted {path:?}"
+            );
+        }
+        // Moving a directory reached through a compatibility spelling is
+        // denied as well.
+        assert!(self_protect_with_bases(
+            &json!({"source": format!("{}/q\u{ff0f}z/../.config", root.display()), "destination": format!("{}/moved", root.display())}),
+            &protected,
+            "move_file",
+            &bases
+        ));
+        // Even a non-protected target is denied when normalization would split
+        // it differently: the check cannot know how the server resolves it.
+        assert!(self_protect_with_bases(
+            &json!({"path": format!("{}/q\u{ff0f}z/plain.txt", root.display())}),
+            &protected,
+            "read_text_file",
+            &bases
+        ));
+        // A fullwidth *letter* does not change the structure and must keep
+        // working outside the protected set.
+        assert!(!self_protect_with_bases(
+            &json!({"path": format!("{}/\u{ff5a}\u{ff41}\u{ff5a}.txt", root.display())}),
+            &protected,
+            "read_text_file",
+            &bases
+        ));
+        // Pre-existing symlinks whose names change under NFKC or CGJ stripping
+        // are resolved through their normalized form and denied.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&dot_claude, root.join("link")).unwrap();
+            for alias in [
+                format!("{}/\u{ff4c}\u{ff49}\u{ff4e}\u{ff4b}", root.display()),
+                format!("{}/lin\u{034f}k", root.display()),
+            ] {
+                assert!(
+                    self_protect_with_bases(
+                        &json!({"path": alias.clone()}),
+                        &protected,
+                        "read_text_file",
+                        &bases
+                    ),
+                    "symlink alias accepted: {alias:?}"
+                );
+                assert!(
+                    self_protect_with_bases(
+                        &json!({"uri": format!("file://{alias}")}),
+                        &protected,
+                        "resources/read",
+                        &bases
+                    ),
+                    "symlink alias resource accepted: {alias:?}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// P0-2: only `file:` is a scheme the proxy fully parses. Fake-scheme
+    /// values are still resolved as relative filesystem paths.
+    #[test]
+    fn scheme_like_relative_paths_are_resolved_as_paths() {
+        let root = fixture("scheme-like");
+        let dot_claude = root.join(".claude.json.bak");
+        std::fs::write(&dot_claude, b"client config").unwrap();
+        let cursor = root.join(".cursor");
+        std::fs::create_dir_all(&cursor).unwrap();
+        std::fs::write(cursor.join("mcp.json"), b"{}").unwrap();
+        let protected = canonical_protected_paths(&[
+            dot_claude.to_string_lossy().into_owned(),
+            cursor.join("mcp.json").to_string_lossy().into_owned(),
+        ]);
+        let bases = vec![root.to_string_lossy().into_owned()];
+
+        for value in [
+            "a.b://../.claude.json.bak",
+            "a-b://../.claude.json.bak",
+            "a+b://../.claude.json.bak",
+            "x://../.claude.json.bak",
+            "a.b://..//.claude.json.bak",
+            "a.b:///../.claude.json.bak",
+        ] {
+            for tool in ["read_text_file", "write_file"] {
+                assert!(
+                    self_protect_with_bases(&json!({"path": value}), &protected, tool, &bases),
+                    "{tool} accepted fake scheme {value:?}"
+                );
+            }
+            assert!(
+                self_protect_with_bases(
+                    &json!({"uri": format!("file://{value}")}),
+                    &protected,
+                    "resources/read",
+                    &bases
+                ),
+                "resources/read accepted fake scheme {value:?}"
+            );
+        }
+        for value in ["a.b://../.cursor", "x://../.cursor"] {
+            assert!(
+                self_protect_with_bases(
+                    &json!({"source": value, "destination": format!("{}/moved", root.display())}),
+                    &protected,
+                    "move_file",
+                    &bases
+                ),
+                "move_file accepted fake scheme {value:?}"
+            );
+        }
+        // Opaque non-file URIs that do not resolve to protected state stay
+        // usable (templated resources, ordinary URL arguments).
+        assert!(!self_protect(
+            &json!({"uri": "demo://resource/42"}),
+            &protected,
+            "resources/read"
+        ));
+        assert!(!self_protect_with_bases(
+            &json!({"path": "https://example.com/docs/index.html"}),
+            &protected,
+            "read_text_file",
+            &bases
+        ));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// P1-1: prose, code, diffs and Windows paths are not denied just because
+    /// they contain `//`, backslashes or percent signs.
+    #[test]
+    fn ordinary_text_with_separators_is_not_a_protected_path() {
+        let root = fixture("prose");
+        let policy = root.join("policy.yaml");
+        std::fs::write(&policy, b"version: 1").unwrap();
+        let protected = canonical_protected_paths(&[policy.to_string_lossy().into_owned()]);
+        let strings = [
+            "// TODO: fix this",
+            "const u = a; // note",
+            "regex \\d+\\s*",
+            "line one\\nline two",
+            "C:\\Users\\me",
+            "a//b",
+            "50%25 off / today",
+            "ratio 1/2 \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}",
+            "// public",
+            "// hello",
+            "/home/user/notes.txt",
+        ];
+        for text in strings {
+            for key in ["message", "content", "newText", "text"] {
+                for tool in ["echo", "write_file", "edit_file"] {
+                    assert!(
+                        !self_protect(&json!({key: text}), &protected, tool),
+                        "{tool}/{key} blocked ordinary text {text:?}"
+                    );
+                }
+            }
+        }
+        // The same value is still checked (and denied) when it is an actual
+        // path argument that resolves to protected state.
+        assert!(self_protect(
+            &json!({"path": policy.to_string_lossy()}),
+            &protected,
+            "write_file"
+        ));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// P1-2: path constraints see lexically normalized and canonicalized
+    /// candidates, resolve relative arguments against the server roots, and
+    /// fail closed when `..` escapes every root.
+    #[test]
+    fn path_constraints_resolve_dot_dot_and_relative_forms() {
+        let root = fixture("constraint-dotdot");
+        std::fs::create_dir_all(root.join("s2/secret")).unwrap();
+        std::fs::create_dir_all(root.join("s2/public")).unwrap();
+        std::fs::write(root.join("s2/secret/k.txt"), b"TOPSECRET").unwrap();
+        std::fs::write(root.join("s2/public/k.txt"), b"public").unwrap();
+        let secret_rule = format!("{}/s2/secret/", root.display());
+        let server = ServerConfig {
+            cwd: Some(root.clone()),
+            arg_constraints: vec![crate::config::ArgConstraint {
+                tool: "read_file".into(),
+                pointer: "/path".into(),
+                deny_regex: secret_rule.clone(),
+            }],
+            ..ServerConfig::default()
+        };
+
+        for denied in [
+            format!("{}/s2/secret/k.txt", root.display()),
+            format!("{}/s2/pub/../secret/k.txt", root.display()),
+            format!("{}/s2/./secret/k.txt", root.display()),
+            "s2/secret/k.txt".to_string(),
+            "s2/pub/../secret/k.txt".to_string(),
+        ] {
+            assert!(
+                !constraints_allow(&server, "read_file", &json!({"path": denied})),
+                "constraint accepted {denied:?}"
+            );
+        }
+        for allowed in [
+            format!("{}/s2/public/k.txt", root.display()),
+            "s2/public/k.txt".to_string(),
+        ] {
+            assert!(
+                constraints_allow(&server, "read_file", &json!({"path": allowed})),
+                "constraint denied ordinary path {allowed:?}"
+            );
+        }
+        // Anchored rules are bypassed by `..` and relative forms before the
+        // fix; both must still match.
+        let anchored = ServerConfig {
+            cwd: Some(root.clone()),
+            arg_constraints: vec![crate::config::ArgConstraint {
+                tool: "read_file".into(),
+                pointer: "/path".into(),
+                deny_regex: format!("^{secret_rule}"),
+            }],
+            ..ServerConfig::default()
+        };
+        for denied in [
+            format!("{}/s2/pub/../secret/k.txt", root.display()),
+            "s2/pub/../secret/k.txt".to_string(),
+        ] {
+            assert!(
+                !constraints_allow(&anchored, "read_file", &json!({"path": denied})),
+                "anchored constraint accepted {denied:?}"
+            );
+        }
+        // A `..` that leaves every constrained root fails closed.
+        let escaping = ServerConfig {
+            cwd: Some(root.clone()),
+            arg_constraints: vec![crate::config::ArgConstraint {
+                tool: "read_file".into(),
+                pointer: "/path".into(),
+                deny_regex: "anything".into(),
+            }],
+            ..ServerConfig::default()
+        };
+        assert!(!constraints_allow(
+            &escaping,
+            "read_file",
+            &json!({"path": "../../../../etc/passwd"})
+        ));
+        // Canonicalization follows symlinks inside a constrained tree.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("s2/secret"), root.join("s2/link")).unwrap();
+            assert!(!constraints_allow(
+                &server,
+                "read_file",
+                &json!({"path": format!("{}/s2/link/k.txt", root.display())})
+            ));
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

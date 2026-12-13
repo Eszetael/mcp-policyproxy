@@ -7,8 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Preview status
+
+**v0.1.0 is a preview release.** `self_protect` and path-shaped
+`arg_constraints` are best-effort, string-level defense-in-depth checks, not a
+sandbox. Keep policies, secrets, lockfiles and client configs outside every
+upstream server's allowed roots and use OS-level isolation (Landlock,
+`sandbox-exec`, containers, a separate UID) when strong guarantees are needed.
+See the README section "Preview status and limitations" for the deferred P2
+items.
+
 ### Fixed
 
+- The self-protect tripwire now validates exactly the bytes it forwards and
+  never rewrites a path for the check. Unicode spellings (NFC/NFD/NFKC/NFKD)
+  are matched as additional candidates, and a path argument whose
+  normalization would change its component structure (fullwidth solidus
+  U+FF0F, U+2100 `a/c`, one-dot leaders, fullwidth full stops, other
+  compatibility separators/dots) is denied. This closes the check/forward
+  mismatch where `$HOME/q／z/../.claude.json.bak` passed validation but reached
+  `$HOME/.claude.json.bak` on the server.
+- Only `file:` is treated as a URI the proxy fully parses. Any other
+  `scheme://` value is also evaluated as a relative filesystem path, so
+  `a.b://../.claude.json.bak` can no longer skip self-protect (the upstream
+  resolves it as `a.b:/../.claude.json.bak`).
+- Ordinary prose, code, edit diffs and Windows paths containing `//`,
+  backslashes or percent signs are no longer denied as protected-path
+  references unless they are a path-keyed/schema-path argument or actually
+  resolve to protected state.
+- Path-shaped `arg_constraints` are evaluated on the lexically normalized and
+  canonicalized path, resolve relative arguments against the server roots, and
+  fail closed when `..` escapes every root. `$HOME/s2/pub/../secret/k.txt`
+  can no longer skip a `/s2/secret/` deny rule, including anchored rules.
 - Protected paths are compared in every Unicode normalization form (NFC, NFD,
   NFKC, NFKD, plus case-folded variants) and by device+inode: a protected
   policy, secrets file, lockfile, audit log, client config/backup or `wrap`

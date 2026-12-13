@@ -281,12 +281,19 @@ text such as `"settings.json"` or `"policy.yaml"` in a message is left alone.
 Every candidate goes through one strict path/URI validator: controls
 (TAB/CR/NUL), leading/trailing whitespace, backslashes, encoded separators or
 dots (including double encoding), non-local `file:` hosts, query/fragment and
-paths that do not round-trip are rejected. Only then is the canonical full
-path matched, so unrelated siblings such as `other/policy.yaml` stay readable.
-Relative paths are resolved against the proxy cwd, the upstream server's `cwd`
-and absolute command roots, `$HOME` and the config directory; a multi-component
-relative tail can still deny a protected path when the base is unknowable, but
-a bare filename is not treated as a protected path. The containing directory
+paths that do not round-trip are rejected. The check never rewrites the value
+it is about to forward: the raw bytes are validated and matched, and
+NFC/NFD/NFKC/NFKD spellings are matched as additional candidates. A path
+argument whose normalization would change its component structure (fullwidth
+solidus, compatibility dots, other separator look-alikes) is denied instead of
+being normalized for the check only. Only `file:` is parsed as a URI; a
+non-`file:` `scheme://` value is still evaluated as a relative filesystem path,
+so `a.b://../.claude.json.bak` cannot skip the tripwire. Only then is the
+canonical full path matched, so unrelated siblings such as `other/policy.yaml`
+stay readable. Relative paths are resolved against the proxy cwd, the upstream
+server's `cwd` and absolute command roots, `$HOME` and the config directory; a
+multi-component relative tail can still deny a protected path when the base is
+unknowable, but a bare filename is not treated as a protected path. The containing directory
 and its parent chain are protected against destructive tools (`move_file`,
 `rename`, `delete`, ...), so moving or renaming a directory cannot carry the
 policy away; listing or reading a directory is still allowed. Known client
@@ -351,11 +358,24 @@ no arguments or response bodies. Summarize it with:
 mcp-policyproxy stats --audit audit.jsonl
 ```
 
-## Threat model and limitations
+## Preview status and limitations
+
+**Version 0.1.0 is a preview.** It is suitable for evaluation and for
+defense-in-depth around MCP servers, but it has not been hardened as a security
+boundary. `self_protect` (the protected policy/secrets/client-config tripwire)
+and path-shaped `arg_constraints` are **best-effort, string-level checks**: they
+inspect the arguments the proxy sees and compare normalized path spellings, but
+they cannot know how an upstream server or the operating system will ultimately
+resolve a name. They are **not a sandbox** and must not be treated as one.
+
+For strong guarantees, keep policies, env files, lockfiles and client configs
+**outside every upstream server's allowed roots**, and add OS-level isolation
+(Landlock or another LSM, macOS `sandbox-exec`/App Sandbox, a container, a
+separate UID, or a read-only bind mount) around the servers themselves.
 
 The proxy is intended to reduce risk from compromised MCP server metadata,
 secret exfiltration through MCP tool calls, and accidental exposure of
-high-confidence credentials. It is **not a sandbox**:
+high-confidence credentials. Known limitations:
 
 - Same-UID malware and unrestricted client built-ins (shell, web fetch, browser
   tools) can bypass it entirely.
@@ -382,6 +402,21 @@ high-confidence credentials. It is **not a sandbox**:
   may survive shutdown.
 - Audit records deliberately omit arguments and response bodies and are
   therefore not a full forensic log.
+
+Deferred hardening (P2, tracked for a later release):
+
+- DLP does not detect every encoded variant: lowercase/uppercase hex, secrets
+  split across lines, and base64 wrapped at 76 columns can be missed. A
+  previously observed secret can still be resent in a transformed form.
+- Requests are handled serially per proxy process; a slow upstream call delays
+  unrelated requests.
+- The audit log records the deny/allow decision but not elicitation approvals,
+  request ids or call duration.
+- `arg_constraints` apply per exact tool name; every other tool that can reach
+  the same data needs its own rule.
+- `wrap --cursor` prefers the user config over a project `.cursor/mcp.json`
+  when both exist, and a wrapped Git project keeps the original `.mcp.json.bak`
+  in the work tree.
 
 Use OS-level isolation and least-privilege upstream credentials for stronger
 boundaries.
