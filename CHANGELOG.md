@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+No unreleased changes.
+
+## [0.1.0] - 2026-12-13
+
 ### Preview status
 
 **v0.1.0 is a preview release.** `self_protect` and path-shaped
@@ -190,4 +194,5 @@ First public release.
   policy denials, DLP blocks and taint violations deny the call instead of
   forwarding it.
 
-<!-- TODO: add compare/release links once the public repository URL is known. -->
+[Unreleased]: https://github.com/Eszetael/mcp-policyproxy/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/Eszetael/mcp-policyproxy/releases/tag/v0.1.0

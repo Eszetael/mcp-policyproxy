@@ -8,9 +8,9 @@ description = "A fail-closed local MCP policy proxy with tool pinning, DLP and t
 keywords = ["mcp", "proxy", "security", "policy", "dlp"]
 categories = ["command-line-utilities", "network-programming", "security"]
 readme = "README.md"
-# TODO: add repository/homepage once a public URL exists:
-# repository = "<url>"
-# homepage = "<url>"
+repository = "https://github.com/Eszetael/mcp-policyproxy"
+homepage = "https://github.com/Eszetael/mcp-policyproxy"
+documentation = "https://docs.rs/mcp-policyproxy"
 exclude = [
     ".swarm/**",
     "*.bak",

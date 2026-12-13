@@ -1,5 +1,9 @@
 # mcp-policyproxy
 
+[![CI](https://github.com/Eszetael/mcp-policyproxy/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Eszetael/mcp-policyproxy/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/mcp-policyproxy.svg)](https://crates.io/crates/mcp-policyproxy)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
+
 `mcp-policyproxy` is a local Rust MCP stdio proxy that applies fail-closed
 policy, pins tool metadata in an RFC 8785 lockfile, redacts high-confidence
 credentials, tracks session taint, optionally lazy-loads verified tools, and
@@ -32,13 +36,43 @@ any stdio client) and the real MCP servers. The client launches one
 
 ## Install
 
-The crate is not published yet, so install from a checkout:
+### From crates.io
 
 ```sh
-cargo install --path .
+cargo install mcp-policyproxy --locked
 ```
 
-Or build a release binary:
+This builds and installs the `mcp-policyproxy` binary into `~/.cargo/bin`
+(Rust **1.100** or newer).
+
+### Prebuilt binaries
+
+Release archives are published on the
+[GitHub Releases page](https://github.com/Eszetael/mcp-policyproxy/releases).
+Download the archive for your platform plus `SHA256SUMS`, verify the checksum,
+then unpack:
+
+```sh
+# Linux/macOS: replace the archive name with your target
+sha256sum -c SHA256SUMS --ignore-missing
+tar -xzf mcp-policyproxy-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
+install -m 0755 mcp-policyproxy ~/.local/bin/
+```
+
+On Windows, compare the hash in PowerShell before extracting:
+
+```powershell
+Get-FileHash .\mcp-policyproxy-v0.1.0-x86_64-pc-windows-msvc.zip -Algorithm SHA256
+# compare with the matching line in SHA256SUMS, then
+Expand-Archive .\mcp-policyproxy-v0.1.0-x86_64-pc-windows-msvc.zip .
+```
+
+Available targets: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
+`x86_64-apple-darwin`, `aarch64-apple-darwin`,
+`x86_64-pc-windows-msvc`. Archives contain the binary, `README.md`,
+`CHANGELOG.md` and both license files.
+
+### From source
 
 ```sh
 cargo build --release
@@ -439,10 +473,11 @@ boundaries.
 
 Please do not open a public issue for a security problem.
 
-The project repository is not public yet. Until GitHub private vulnerability
-reporting is available, report vulnerabilities privately to the maintainers
-through the channel you obtained the source from. Once the repository is
-published, use its **Security → Report a vulnerability** flow.
+Use GitHub's private vulnerability reporting on this repository
+(**Security → Report a vulnerability**, or
+[open a draft advisory](https://github.com/Eszetael/mcp-policyproxy/security/advisories/new)).
+If that flow is unavailable, contact the maintainers privately through the
+channel you obtained the source from.
 
 Include the affected version, a minimal policy/config and reproduction steps.
 Never include real credentials, tokens or customer data. Confirmed issues will
