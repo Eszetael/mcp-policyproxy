@@ -156,8 +156,15 @@ It:
   empty client values are passed through instead of failing startup;
 - gives every generated policy its own `mcp-lock-<hash>.json` (per client and
   per project) so lockfiles never collide;
-- protects the wrapped client config and its `.bak` backup through the
-  generated policy's `protected_paths`;
+- protects the wrapped client config and its backup through the generated
+  policy's `protected_paths`; the project config has priority in
+  `wrap --cursor` (project `.cursor/mcp.json` when it exists, otherwise
+  `~/.cursor/mcp.json`) and the selected file is printed;
+- stores the backup next to the client config (`<config>.bak`), or, when the
+  config is inside a Git repository, under
+  `<user config>/mcp-policyproxy/backups/<sha256>.bak` (registered in the
+  managed-state registry) so `git status` stays clean; `unwrap` restores
+  backups from both locations, including legacy v0.1.0 `.bak` files;
 - writes the generated policy and backup as `0600` (they may contain literal
   secrets in `args`), writes atomically (`tmp` + `rename`), refuses to wrap an
   already wrapped file, and removes the `0600` backup only after a successful
@@ -480,9 +487,6 @@ Deferred hardening (P2, tracked for a later release):
   request ids or call duration.
 - `arg_constraints` apply per exact tool name; every other tool that can reach
   the same data needs its own rule.
-- `wrap --cursor` prefers the user config over a project `.cursor/mcp.json`
-  when both exist, and a wrapped Git project keeps the original `.mcp.json.bak`
-  in the work tree.
 
 Use OS-level isolation and least-privilege upstream credentials for stronger
 boundaries.

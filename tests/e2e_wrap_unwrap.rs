@@ -683,3 +683,297 @@ fn unwrap_accepts_a_v0_1_0_bare_command_fixture() {
     assert!(!backup.exists());
     assert!(restored.get("__mcp_policyproxy_wrapped").is_none());
 }
+
+fn binary() -> &'static str {
+    env!("CARGO_BIN_EXE_mcp-policyproxy")
+}
+
+fn git_init(dir: &Path) -> bool {
+    std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(dir)
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+#[test]
+fn cursor_resolution_prefers_project_config_over_global() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let cwd = dir.path().join("project");
+    fs::create_dir_all(home.join(".cursor")).unwrap();
+    fs::create_dir_all(cwd.join(".cursor")).unwrap();
+    fs::write(cwd.join(".cursor/mcp.json"), b"{}").unwrap();
+    // Project exists but no global => project.
+    assert_eq!(
+        wrap::resolve_client_path_in(None, true, false, false, &home, &cwd).unwrap(),
+        PathBuf::from(".cursor/mcp.json")
+    );
+    // Both exist => project wins, matching the README quickstart.
+    fs::write(home.join(".cursor/mcp.json"), b"{}").unwrap();
+    assert_eq!(
+        wrap::resolve_client_path_in(None, true, false, false, &home, &cwd).unwrap(),
+        PathBuf::from(".cursor/mcp.json")
+    );
+    // Only global exists => global.
+    fs::remove_file(cwd.join(".cursor/mcp.json")).unwrap();
+    assert_eq!(
+        wrap::resolve_client_path_in(None, true, false, false, &home, &cwd).unwrap(),
+        home.join(".cursor/mcp.json")
+    );
+}
+
+#[test]
+fn wrap_inside_git_repo_keeps_backup_out_of_tree_and_unwrap_restores_it() {
+    use mcp_policyproxy::{config::Config, lockfile::Lockfile, policy, proxy::Proxy};
+
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    fs::create_dir_all(project.join(".cursor")).unwrap();
+    if !git_init(&project) {
+        eprintln!("skipping test: git executable is unavailable");
+        return;
+    }
+    let home = root.path().join("home");
+    fs::create_dir_all(home.join(".cursor")).unwrap();
+    let global_config = serde_json::json!({"mcpServers":{"global":{"command":"node"}}});
+    fs::write(
+        home.join(".cursor/mcp.json"),
+        serde_json::to_vec_pretty(&global_config).unwrap(),
+    )
+    .unwrap();
+    let client = project.join(".cursor/mcp.json");
+    let original = serde_json::json!({
+        "mcpServers": {"local": {"command": "node", "args": ["srv.js"]}}
+    });
+    let original_bytes = serde_json::to_vec_pretty(&original).unwrap();
+    fs::write(&client, &original_bytes).unwrap();
+    let state = root.path().join("state");
+
+    let output = std::process::Command::new(binary())
+        .args(["wrap", "--cursor"])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("MCP_POLICYPROXY_STATE_DIR", &state)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "wrap failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(".cursor/mcp.json") || stderr.contains(".cursor\\mcp.json"),
+        "wrap should report the selected config: {stderr}"
+    );
+    assert!(
+        !project.join(".cursor/mcp.json.bak").exists(),
+        "backup must not be left in the Git work tree"
+    );
+    let backups = state.join("backups");
+    let entries = fs::read_dir(&backups)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .collect::<Vec<_>>();
+    assert_eq!(entries.len(), 1, "expected one state backup: {entries:?}");
+    let backup = entries[0].clone();
+    assert!(backup.extension().is_some_and(|ext| ext == "bak"));
+    let digest = backup.file_stem().unwrap().to_string_lossy().into_owned();
+    assert_eq!(digest.len(), 64, "backup name must be a full SHA-256 hex");
+    assert!(
+        digest.chars().all(|c| c.is_ascii_hexdigit()),
+        "backup name is not hex: {digest}"
+    );
+    // Project config was wrapped; the global config was not touched.
+    let wrapped: Value = serde_json::from_slice(&fs::read(&client).unwrap()).unwrap();
+    assert!(wrapped.get("__mcp_policyproxy_wrapped").is_some());
+    let global: Value =
+        serde_json::from_slice(&fs::read(home.join(".cursor/mcp.json")).unwrap()).unwrap();
+    assert_eq!(global, global_config);
+    // `git status` must not show the backup as a new untracked file.
+    let status = std::process::Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(&project)
+        .output()
+        .unwrap();
+    assert!(
+        status.status.success(),
+        "git status failed: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let status_text = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        !status_text.contains(".bak"),
+        "backup leaked into git status: {status_text}"
+    );
+    // Generated policy and registry both cover the backup path.
+    let policy_path = project.join("policy-cursor.yaml");
+    let policy_text = fs::read_to_string(&policy_path).unwrap();
+    let mut config: Config = serde_saphyr::from_str(&policy_text).unwrap();
+    assert!(
+        config
+            .protected_paths
+            .iter()
+            .any(|path| path.file_name() == backup.file_name()),
+        "backup missing from protected_paths: {:?}",
+        config.protected_paths
+    );
+    let registry: Value =
+        serde_json::from_slice(&fs::read(state.join("registry.json")).unwrap()).unwrap();
+    assert!(
+        registry["paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry.as_str() == Some(&backup.to_string_lossy())),
+        "{registry}"
+    );
+    config.state_registry = Some(state.join("registry.json"));
+    let proxy = Proxy::new(
+        config,
+        Lockfile {
+            version: 1,
+            ..Lockfile::default()
+        },
+        policy_path,
+    );
+    assert!(
+        policy::self_protect(
+            &serde_json::json!({"path": backup}),
+            &proxy.protected,
+            "read_file"
+        ),
+        "state backup is readable through the proxy"
+    );
+    // A peer proxy with no `protected_paths` of its own must still protect the
+    // backup solely through the shared managed-state registry.
+    let peer_config = Config {
+        state_registry: Some(state.join("registry.json")),
+        ..Config::default()
+    };
+    let peer = Proxy::new(
+        peer_config,
+        Lockfile {
+            version: 1,
+            ..Lockfile::default()
+        },
+        project.join("peer-policy.yaml"),
+    );
+    assert!(
+        policy::self_protect(
+            &serde_json::json!({"path": backup}),
+            &peer.protected,
+            "read_file"
+        ),
+        "state backup is readable through a peer proxy using only registry.json"
+    );
+
+    // unwrap restores the project config and removes the state backup.
+    let output = std::process::Command::new(binary())
+        .args(["unwrap", "--cursor"])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("MCP_POLICYPROXY_STATE_DIR", &state)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "unwrap failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read(&client).unwrap(), original_bytes);
+    assert!(!backup.exists(), "backup must be removed after unwrap");
+    assert_eq!(
+        fs::read(home.join(".cursor/mcp.json")).unwrap(),
+        serde_json::to_vec_pretty(&global_config).unwrap()
+    );
+}
+
+#[test]
+fn unwrap_accepts_legacy_adjacent_backup_inside_git_repo() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    fs::create_dir_all(project.join(".git")).unwrap();
+    let client = project.join("client.json");
+    let backup = project.join("client.json.bak");
+    fs::write(
+        &client,
+        include_bytes!("fixtures/v0.1.0/wrapped-client.json"),
+    )
+    .unwrap();
+    fs::write(
+        &backup,
+        include_bytes!("fixtures/v0.1.0/wrapped-client.original.json"),
+    )
+    .unwrap();
+    wrap::unwrap(&client).unwrap();
+    let restored: Value = serde_json::from_slice(&fs::read(&client).unwrap()).unwrap();
+    assert_eq!(
+        restored["mcpServers"],
+        serde_json::json!({"local":{"command":"node","args":["server.js"]}})
+    );
+    assert!(!backup.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_config_backup_is_still_found_by_unwrap() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    fs::create_dir_all(project.join(".git")).unwrap();
+    fs::create_dir_all(project.join(".cursor")).unwrap();
+    let original = serde_json::json!({
+        "mcpServers": {"local": {"command": "node", "args": ["srv.js"]}}
+    });
+    let original_bytes = serde_json::to_vec_pretty(&original).unwrap();
+    let target = root.path().join("dotfiles-mcp.json");
+    fs::write(&target, &original_bytes).unwrap();
+    let client = project.join(".cursor/mcp.json");
+    std::os::unix::fs::symlink(&target, &client).unwrap();
+    let home = root.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let state = root.path().join("state");
+
+    let output = std::process::Command::new(binary())
+        .args(["wrap", "--cursor"])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("MCP_POLICYPROXY_STATE_DIR", &state)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "wrap failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        fs::symlink_metadata(&client).unwrap().is_file(),
+        "wrap must replace the config atomically with a regular file"
+    );
+    let backups = state.join("backups");
+    let entries = fs::read_dir(&backups)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .collect::<Vec<_>>();
+    assert_eq!(entries.len(), 1, "missing state backup: {entries:?}");
+    let backup = entries[0].clone();
+    let output = std::process::Command::new(binary())
+        .args(["unwrap", "--cursor"])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("MCP_POLICYPROXY_STATE_DIR", &state)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "unwrap failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read(&client).unwrap(), original_bytes);
+    assert!(!backup.exists(), "backup must be removed after unwrap");
+    assert_eq!(fs::read(&target).unwrap(), original_bytes);
+}

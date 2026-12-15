@@ -83,7 +83,7 @@ fn wrap_internal(
     if document.get(WRAPPED_MARKER).and_then(Value::as_bool) == Some(true) {
         return Err("configuration is already wrapped".into());
     }
-    let backup = backup_path(&client_path);
+    let backup = backup_path_for(&client_path)?;
     if backup.exists() {
         return Err(format!("backup already exists: {}", backup.display()));
     }
@@ -391,7 +391,9 @@ pub fn unwrap(path: &Path) -> Result<(), String> {
                 .into(),
         );
     }
-    let backup = backup_path(path);
+    let backup = existing_backup_path(path).ok_or_else(|| {
+        "read backup: no backup file found next to the config or in the state directory".to_string()
+    })?;
     let original_bytes = fs::read(&backup).map_err(|e| format!("read backup: {e}"))?;
     let original: Value =
         serde_json::from_slice(&original_bytes).map_err(|_| "invalid configuration backup")?;
@@ -438,18 +440,68 @@ pub fn resolve_client_path(
     if let Some(path) = explicit {
         return Ok(path);
     }
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or("HOME is not set; pass --file")?;
+    let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+    // Project-local configs do not need a home directory (important on
+    // Windows where HOME is normally unset and USERPROFILE is used instead).
+    if cursor {
+        let project = PathBuf::from(".cursor/mcp.json");
+        if cwd.join(&project).exists() {
+            return Ok(project);
+        }
+    }
+    if claude_code {
+        let project = PathBuf::from(".mcp.json");
+        if cwd.join(&project).exists() {
+            return Ok(project);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    if claude_desktop {
+        return std::env::var_os("APPDATA")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .map(|path| path.join("Claude/claude_desktop_config.json"))
+            .ok_or_else(|| "APPDATA is not set; pass --file".to_string());
+    }
+    let home = home_directory().ok_or("HOME is not set; pass --file")?;
+    resolve_client_path_in(None, cursor, claude_code, claude_desktop, &home, &cwd)
+}
+
+fn home_directory() -> Option<PathBuf> {
+    if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(home));
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(profile) = std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(profile));
+    }
+    None
+}
+
+/// Resolution with explicit `home`/`cwd` roots, kept separate so tests do not
+/// have to mutate process-wide environment variables.
+pub fn resolve_client_path_in(
+    explicit: Option<PathBuf>,
+    cursor: bool,
+    claude_code: bool,
+    claude_desktop: bool,
+    home: &Path,
+    cwd: &Path,
+) -> Result<PathBuf, String> {
+    if let Some(path) = explicit {
+        return Ok(path);
+    }
     if cursor {
         let global = home.join(".cursor/mcp.json");
         let project = PathBuf::from(".cursor/mcp.json");
-        return Ok(if global.exists() { global } else { project });
+        let project_exists = cwd.join(&project).exists();
+        return Ok(if project_exists { project } else { global });
     }
     if claude_code {
         let project = PathBuf::from(".mcp.json");
         let global = home.join(".claude.json");
-        return Ok(if project.exists() { project } else { global });
+        let project_exists = cwd.join(&project).exists();
+        return Ok(if project_exists { project } else { global });
     }
     if claude_desktop {
         #[cfg(target_os = "macos")]
@@ -553,11 +605,62 @@ fn inside_git_repo(path: &Path) -> bool {
     start.ancestors().any(|dir| dir.join(".git").exists())
 }
 
-fn backup_path(path: &Path) -> PathBuf {
+fn legacy_backup_path(path: &Path) -> PathBuf {
     path.with_extension(format!(
         "{}.bak",
         path.extension().and_then(|v| v.to_str()).unwrap_or("json")
     ))
+}
+
+/// Backups for configs inside a Git work tree live under
+/// `<user config>/mcp-policyproxy/backups/<sha256>.bak` so wrapping never
+/// creates untracked files in the repository.
+fn state_backup_path(path: &Path) -> Option<PathBuf> {
+    let root = crate::policy::default_state_root()?;
+    // Canonicalize only the parent directory and keep the final file name:
+    // resolving a symlinked config file would change the hash when
+    // `write_atomic` replaces the symlink with a regular file, making the
+    // backup impossible to find on `unwrap`.
+    let absolute = absolute_path(path).unwrap_or_else(|_| path.to_path_buf());
+    let identity = match (absolute.parent(), absolute.file_name()) {
+        (Some(parent), Some(name)) => {
+            let parent = parent
+                .canonicalize()
+                .unwrap_or_else(|_| parent.to_path_buf());
+            strip_windows_verbatim(&parent).join(name)
+        }
+        _ => absolute,
+    };
+    let digest = format!(
+        "{:x}",
+        Sha256::digest(identity.to_string_lossy().as_bytes())
+    );
+    Some(root.join("backups").join(format!("{digest}.bak")))
+}
+
+fn backup_path_for(path: &Path) -> Result<PathBuf, String> {
+    if inside_git_repo(path) {
+        return state_backup_path(path).ok_or_else(|| {
+            "cannot store the backup outside the Git repository: user config directory is unavailable"
+                .to_string()
+        });
+    }
+    Ok(legacy_backup_path(path))
+}
+
+/// Prefer the state-directory backup for new wraps, but still recognise the
+/// legacy adjacent `.bak` written by v0.1.0 (including inside Git repos).
+fn existing_backup_path(path: &Path) -> Option<PathBuf> {
+    if let Some(state) = state_backup_path(path)
+        && state.exists()
+    {
+        return Some(state);
+    }
+    let legacy = legacy_backup_path(path);
+    if legacy.exists() {
+        return Some(legacy);
+    }
+    None
 }
 
 /// Never silently replace a generated policy that belongs to another client

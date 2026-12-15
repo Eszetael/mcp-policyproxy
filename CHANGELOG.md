@@ -12,6 +12,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `wrap --command <path>` overrides the proxy command written to the client
   config; `--command mcp-policyproxy` keeps the legacy bare-name behaviour.
 
+### Fixed
+
+- `wrap --cursor` now prefers the project `.cursor/mcp.json` when it exists
+  and falls back to `~/.cursor/mcp.json`, matching the README quickstart; the
+  selected client config path is printed.
+- Wrapping a client config inside a Git repository now stores the backup
+  outside the work tree at
+  `<user config>/mcp-policyproxy/backups/<sha256>.bak` and registers/protects
+  it with the managed state, so `wrap` leaves `git status` clean. `unwrap`
+  still restores legacy adjacent `.bak` files, including inside repositories.
+
 ### Changed
 
 - `wrap` writes the canonical absolute path of the running binary as
