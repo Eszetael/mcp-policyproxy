@@ -1,64 +1,325 @@
-use crate::{config::ServerConfig, session::Session};
+use crate::{
+    config::{Config, ServerConfig},
+    session::Session,
+};
 use globset::{GlobBuilder, GlobMatcher};
 use serde_json::Value;
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use unicode_normalization::UnicodeNormalization;
 
-pub fn allowed(server: &ServerConfig, tool: &str, annotations_read_only_pinned: bool) -> bool {
-    if matches_any(&server.deny_tools, tool) {
-        return false;
-    }
-    if server.read_only {
-        return matches_any(&server.allow_tools, tool) || annotations_read_only_pinned;
-    }
-    true
+/// Explicit DFA/program size cap for `arg_constraints` regexes. Oversized
+/// patterns fail compilation at validation/startup instead of consuming
+/// unbounded memory.
+pub const REGEX_SIZE_LIMIT: usize = 1 << 20;
+
+#[derive(Debug, Clone)]
+pub struct CompiledArgConstraint {
+    pub tool: String,
+    pub pointer: String,
+    pub deny_regex: regex::Regex,
 }
 
-pub fn constraints_allow(server: &ServerConfig, tool: &str, arguments: &Value) -> bool {
-    for constraint in server
-        .arg_constraints
-        .iter()
-        .filter(|c| c.tool.eq_ignore_ascii_case(tool))
-    {
-        let Some(value) = arguments.pointer(&constraint.pointer) else {
-            continue;
-        };
-        let text = match value {
-            Value::String(s) => s.clone(),
-            _ => value.to_string(),
-        };
-        let Ok(re) = regex::Regex::new(&constraint.deny_regex) else {
-            return false;
-        };
-        // Path-shaped constraints are evaluated on every spelling the
-        // upstream may resolve: the raw argument, the lexically cleaned path,
-        // canonicalized/realpath forms and each relative candidate root.
-        // A `..` that escapes every constrained root fails closed.
-        if constraint_targets_path(constraint, tool) && constraint_value_is_path(&text) {
-            if validate_path_argument(&text).is_err() {
-                return false;
+#[derive(Debug, Clone)]
+pub struct CompiledTaintOn {
+    pub tool: String,
+    pub pointer: String,
+    pub path_glob: Vec<GlobMatcher>,
+    pub add_labels: Vec<String>,
+}
+
+/// Runtime form of a server policy: every regex and glob is compiled once at
+/// `Config::validate` / `Proxy::new`, never on the per-call hot path.
+#[derive(Debug, Clone)]
+pub struct CompiledServerPolicy {
+    denied_all: bool,
+    read_only: bool,
+    allow_tools: Vec<GlobMatcher>,
+    deny_tools: Vec<GlobMatcher>,
+    arg_constraints: Vec<CompiledArgConstraint>,
+    taint_on: Vec<CompiledTaintOn>,
+}
+
+impl CompiledServerPolicy {
+    pub fn compile(server: &ServerConfig) -> Result<Self, String> {
+        let allow_tools = server
+            .allow_tools
+            .iter()
+            .map(|pattern| compile_glob(pattern, false))
+            .collect::<Result<Vec<_>, _>>()?;
+        let deny_tools = server
+            .deny_tools
+            .iter()
+            .map(|pattern| compile_glob(pattern, false))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut arg_constraints = Vec::with_capacity(server.arg_constraints.len());
+        for constraint in &server.arg_constraints {
+            if !constraint.pointer.starts_with('/') && !constraint.pointer.is_empty() {
+                return Err(format!("invalid JSON pointer: {}", constraint.pointer));
             }
-            let Ok(candidates) = constraint_path_candidates(&text, &constraint_bases(server))
-            else {
-                return false;
-            };
-            if candidates
+            let deny_regex = regex::RegexBuilder::new(&constraint.deny_regex)
+                .size_limit(REGEX_SIZE_LIMIT)
+                .dfa_size_limit(REGEX_SIZE_LIMIT)
+                .build()
+                .map_err(|error| format!("invalid deny_regex: {error}"))?;
+            arg_constraints.push(CompiledArgConstraint {
+                tool: constraint.tool.clone(),
+                pointer: constraint.pointer.clone(),
+                deny_regex,
+            });
+        }
+        let taint_on = compile_taint_on_rules(&server.taint_on)?;
+        Ok(Self {
+            denied_all: false,
+            read_only: server.read_only,
+            allow_tools,
+            deny_tools,
+            arg_constraints,
+            taint_on,
+        })
+    }
+
+    fn fail_closed() -> Self {
+        Self {
+            denied_all: true,
+            read_only: false,
+            allow_tools: Vec::new(),
+            deny_tools: Vec::new(),
+            arg_constraints: Vec::new(),
+            taint_on: Vec::new(),
+        }
+    }
+
+    pub fn allowed(&self, tool: &str, annotations_read_only_pinned: bool) -> bool {
+        if self.denied_all {
+            return false;
+        }
+        if self.deny_tools.iter().any(|matcher| matcher.is_match(tool)) {
+            return false;
+        }
+        if self.read_only {
+            return self
+                .allow_tools
                 .iter()
-                .any(|candidate| constraint_regex_matches(&re, candidate))
+                .any(|matcher| matcher.is_match(tool))
+                || annotations_read_only_pinned;
+        }
+        true
+    }
+
+    pub fn constraints_allow(&self, server: &ServerConfig, tool: &str, arguments: &Value) -> bool {
+        if self.denied_all {
+            return false;
+        }
+        for constraint in self
+            .arg_constraints
+            .iter()
+            .filter(|constraint| constraint.tool.eq_ignore_ascii_case(tool))
+        {
+            let Some(value) = arguments.pointer(&constraint.pointer) else {
+                continue;
+            };
+            let text = match value {
+                Value::String(s) => s.clone(),
+                _ => value.to_string(),
+            };
+            // Path-shaped constraints are evaluated on every spelling the
+            // upstream may resolve: the raw argument, the lexically cleaned
+            // path, canonicalized/realpath forms and each relative candidate
+            // root. A `..` that escapes every constrained root fails closed.
+            if constraint_targets_path(&constraint.pointer, tool) && constraint_value_is_path(&text)
+            {
+                if validate_path_argument(&text).is_err() {
+                    return false;
+                }
+                let Ok(candidates) = constraint_path_candidates(&text, &constraint_bases(server))
+                else {
+                    return false;
+                };
+                if candidates
+                    .iter()
+                    .any(|candidate| constraint_regex_matches(&constraint.deny_regex, candidate))
+                {
+                    return false;
+                }
+                continue;
+            }
+            if decoded_candidates(&text)
+                .iter()
+                .any(|candidate| constraint.deny_regex.is_match(candidate))
             {
                 return false;
             }
-            continue;
         }
-        if decoded_candidates(&text)
+        true
+    }
+
+    pub fn resource_path_allowed(&self, server: &ServerConfig, path: &str) -> bool {
+        if self.denied_all {
+            return false;
+        }
+        let Ok(path) = validate_path_argument(path) else {
+            return false;
+        };
+        const READ_TOOLS: [&str; 7] = [
+            "read",
+            "read_file",
+            "read_text_file",
+            "read_multiple_files",
+            "read_media_file",
+            "read_resource",
+            "fs_read",
+        ];
+        if READ_TOOLS
             .iter()
-            .any(|candidate| re.is_match(candidate))
+            .any(|tool| self.deny_tools.iter().any(|matcher| matcher.is_match(tool)))
         {
             return false;
         }
+        let Ok(candidates) = constraint_path_candidates(&path, &constraint_bases(server)) else {
+            return false;
+        };
+        for constraint in &self.arg_constraints {
+            if candidates
+                .iter()
+                .any(|candidate| constraint_regex_matches(&constraint.deny_regex, candidate))
+            {
+                return false;
+            }
+        }
+        true
     }
-    true
+
+    pub fn taint_on_labels(&self, tool: &str, arguments: &Value) -> Vec<String> {
+        if self.denied_all {
+            return Vec::new();
+        }
+        taint_on_labels_for(&self.taint_on, tool, arguments)
+    }
+}
+
+/// Compile only the per-tool `taint_on` rules. Kept separate from
+/// `CompiledServerPolicy::compile` so the public `taint::labels_from_taint_on`
+/// helper depends on nothing else in `ServerConfig`.
+pub fn compile_taint_on_rules(
+    rules: &[crate::config::TaintOnRule],
+) -> Result<Vec<CompiledTaintOn>, String> {
+    let mut compiled = Vec::with_capacity(rules.len());
+    for rule in rules {
+        if rule.pointer.is_empty() || !rule.pointer.starts_with('/') {
+            return Err("invalid taint_on pointer".into());
+        }
+        let path_glob = rule
+            .path_glob
+            .iter()
+            .map(|pattern| compile_glob(pattern, false))
+            .collect::<Result<Vec<_>, _>>()?;
+        compiled.push(CompiledTaintOn {
+            tool: rule.tool.clone(),
+            pointer: rule.pointer.clone(),
+            path_glob,
+            add_labels: rule.add_labels.clone(),
+        });
+    }
+    Ok(compiled)
+}
+
+pub fn taint_on_labels_for(
+    rules: &[CompiledTaintOn],
+    tool: &str,
+    arguments: &Value,
+) -> Vec<String> {
+    let mut labels = Vec::new();
+    for rule in rules {
+        if !rule.tool.eq_ignore_ascii_case(tool) {
+            continue;
+        }
+        let Some(value) = arguments.pointer(&rule.pointer) else {
+            continue;
+        };
+        let text = match value {
+            Value::String(text) => text.clone(),
+            other => other.to_string(),
+        };
+        if rule.path_glob.is_empty() || path_matches_compiled(&rule.path_glob, &text) {
+            for label in &rule.add_labels {
+                if !labels.iter().any(|existing| existing == label) {
+                    labels.push(label.clone());
+                }
+            }
+        }
+    }
+    labels
+}
+
+fn compile_glob(pattern: &str, literal_separator: bool) -> Result<GlobMatcher, String> {
+    GlobBuilder::new(pattern)
+        .case_insensitive(true)
+        .literal_separator(literal_separator)
+        .build()
+        .map(|glob| glob.compile_matcher())
+        .map_err(|error| error.to_string())
+}
+
+fn path_matches_compiled(matchers: &[GlobMatcher], value: &str) -> bool {
+    let normalized = crate::dlp::normalize(value);
+    let basename = value.rsplit(['/', '\\']).next().unwrap_or(value);
+    matchers.iter().any(|matcher| {
+        matcher.is_match(value) || matcher.is_match(&normalized) || matcher.is_match(basename)
+    })
+}
+
+/// All compiled runtime policy state for one proxy instance.
+#[derive(Debug, Clone)]
+pub struct CompiledPolicy {
+    servers: BTreeMap<String, CompiledServerPolicy>,
+    taint: crate::taint::CompiledTaint,
+}
+
+impl CompiledPolicy {
+    pub fn compile(config: &Config) -> Result<Self, String> {
+        let mut servers = BTreeMap::new();
+        for (name, server) in &config.servers {
+            let compiled = CompiledServerPolicy::compile(server)
+                .map_err(|error| format!("server {name}: {error}"))?;
+            servers.insert(name.clone(), compiled);
+        }
+        let taint = crate::taint::CompiledTaint::compile(&config.taint)?;
+        Ok(Self { servers, taint })
+    }
+
+    pub fn fail_closed(config: &Config) -> Self {
+        let servers = config
+            .servers
+            .keys()
+            .map(|name| (name.clone(), CompiledServerPolicy::fail_closed()))
+            .collect();
+        Self {
+            servers,
+            taint: crate::taint::CompiledTaint::fail_closed(),
+        }
+    }
+
+    pub fn server(&self, name: &str) -> Option<&CompiledServerPolicy> {
+        self.servers.get(name)
+    }
+
+    pub fn taint(&self) -> &crate::taint::CompiledTaint {
+        &self.taint
+    }
+}
+
+pub fn allowed(server: &ServerConfig, tool: &str, annotations_read_only_pinned: bool) -> bool {
+    CompiledServerPolicy::compile(server)
+        .map(|compiled| compiled.allowed(tool, annotations_read_only_pinned))
+        .unwrap_or(false)
+}
+
+pub fn constraints_allow(server: &ServerConfig, tool: &str, arguments: &Value) -> bool {
+    CompiledServerPolicy::compile(server)
+        .map(|compiled| compiled.constraints_allow(server, tool, arguments))
+        .unwrap_or(false)
 }
 
 /// Roots a relative path constraint argument may resolve against: the
@@ -137,8 +398,8 @@ fn constraint_regex_matches(regex: &regex::Regex, candidate: &str) -> bool {
             .any(|candidate| regex.is_match(candidate))
 }
 
-fn constraint_targets_path(constraint: &crate::config::ArgConstraint, tool: &str) -> bool {
-    let pointer = constraint.pointer.to_ascii_lowercase();
+fn constraint_targets_path(pointer: &str, tool: &str) -> bool {
+    let pointer = pointer.to_ascii_lowercase();
     let tool = tool.to_ascii_lowercase();
     pointer.contains("path")
         || pointer.contains("file")
@@ -1369,41 +1630,9 @@ pub fn managed_peer_paths(directory: &std::path::Path) -> Vec<String> {
 /// equivalent resource channel, and every `arg_constraints` deny regex is
 /// matched against the normalized path.
 pub fn resource_path_allowed(server: &ServerConfig, path: &str) -> bool {
-    let Ok(path) = validate_path_argument(path) else {
-        return false;
-    };
-    const READ_TOOLS: [&str; 7] = [
-        "read",
-        "read_file",
-        "read_text_file",
-        "read_multiple_files",
-        "read_media_file",
-        "read_resource",
-        "fs_read",
-    ];
-    if READ_TOOLS
-        .iter()
-        .any(|tool| matches_any(&server.deny_tools, tool))
-    {
-        return false;
-    }
-    // File resources get the same lexical/canonical candidate set as tool
-    // constraint arguments, so `..` and alias spellings cannot skip a rule.
-    let Ok(candidates) = constraint_path_candidates(&path, &constraint_bases(server)) else {
-        return false;
-    };
-    for constraint in &server.arg_constraints {
-        let Ok(regex) = regex::Regex::new(&constraint.deny_regex) else {
-            return false;
-        };
-        if candidates
-            .iter()
-            .any(|candidate| constraint_regex_matches(&regex, candidate))
-        {
-            return false;
-        }
-    }
-    true
+    CompiledServerPolicy::compile(server)
+        .map(|compiled| compiled.resource_path_allowed(server, path))
+        .unwrap_or(false)
 }
 
 /// Candidate strings evaluated by policy checks: the raw value, its NFKC
@@ -1440,18 +1669,6 @@ pub fn decoded_candidates(value: &str) -> Vec<String> {
         }
     }
     candidates
-}
-
-fn matches_any(patterns: &[String], value: &str) -> bool {
-    patterns.iter().any(|p| {
-        GlobBuilder::new(p)
-            .case_insensitive(true)
-            .build()
-            .is_ok_and(|g| {
-                let matcher: GlobMatcher = g.compile_matcher();
-                matcher.is_match(value)
-            })
-    })
 }
 
 pub fn record_response_taint(session: &mut Session, labels: &[String], fingerprints: &[String]) {

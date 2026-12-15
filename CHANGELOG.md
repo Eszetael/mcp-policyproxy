@@ -25,6 +25,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `arg_constraints` deny regexes and `taint_on` path globs (plus tool and
+  taint-rule globs) are compiled once during config validation/proxy startup
+  instead of on every call. Regex compilation uses an explicit 1 MiB
+  `size_limit`/`dfa_size_limit`, so oversized patterns are rejected fail-closed
+  at startup.
 - `wrap` writes the canonical absolute path of the running binary as
   `command`, so IDEs launched without `~/.cargo/bin` in `PATH` can still start
   the proxy. It prints a warning when wrapping from a temporary directory or a

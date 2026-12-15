@@ -1,4 +1,3 @@
-use globset::GlobBuilder;
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
@@ -336,43 +335,10 @@ impl Config {
             if config.transport == "http" && config.url.as_deref().is_none_or(str::is_empty) {
                 return Err(format!("http server {server} has no url"));
             }
-            for constraint in &config.arg_constraints {
-                regex::Regex::new(&constraint.deny_regex)
-                    .map_err(|e| format!("invalid deny_regex: {e}"))?;
-                if !constraint.pointer.starts_with('/') && !constraint.pointer.is_empty() {
-                    return Err(format!("invalid JSON pointer: {}", constraint.pointer));
-                }
-            }
-            for rule in &config.taint_on {
-                if rule.pointer.is_empty() || !rule.pointer.starts_with('/') {
-                    return Err(format!("invalid taint_on pointer for {server}"));
-                }
-                for pattern in &rule.path_glob {
-                    GlobBuilder::new(pattern)
-                        .case_insensitive(true)
-                        .literal_separator(false)
-                        .build()
-                        .map_err(|e| e.to_string())?;
-                }
-            }
-            for pattern in config.allow_tools.iter().chain(&config.deny_tools) {
-                GlobBuilder::new(pattern)
-                    .case_insensitive(true)
-                    .build()
-                    .map_err(|e| e.to_string())?;
-            }
         }
-        for rule in &self.taint.rules {
-            if !matches!(rule.action.as_str(), "deny" | "confirm") {
-                return Err("invalid taint action".into());
-            }
-            for pattern in rule.when_tainted.iter().chain(&rule.on_target) {
-                GlobBuilder::new(pattern)
-                    .case_insensitive(true)
-                    .build()
-                    .map_err(|e| e.to_string())?;
-            }
-        }
+        // Compile every regex/glob once with the explicit size cap so syntax
+        // and resource-limit errors fail at startup, not on the hot path.
+        crate::policy::CompiledPolicy::compile(self)?;
         Ok(())
     }
 
@@ -425,6 +391,29 @@ mod tests {
             config.taint.rules[0].when_tainted,
             vec!["private", "secret_seen"]
         );
+    }
+
+    #[test]
+    fn invalid_and_oversized_arg_constraint_regexes_fail_validation() {
+        for pattern in ["[", "(?:a{100}){1000}"] {
+            let yaml = format!(
+                r#"version: 1
+servers:
+  srv:
+    transport: stdio
+    cmd: ["true"]
+    arg_constraints:
+      - tool: read_file
+        pointer: /path
+        deny_regex: '{pattern}'
+"#
+            );
+            let config: Config = serde_saphyr::from_str(&yaml).unwrap();
+            assert!(
+                config.validate().is_err(),
+                "pattern {pattern:?} must be rejected at config validation"
+            );
+        }
     }
 
     #[test]

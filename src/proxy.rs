@@ -6,7 +6,6 @@ use crate::{
     lockfile::Lockfile,
     policy, protocol,
     session::Session,
-    taint,
     upstream::UpstreamManager,
 };
 use serde_json::{Value, json};
@@ -23,6 +22,7 @@ pub struct Proxy {
     /// Exact protected files and move-protected directories for self-protect.
     pub protected: policy::ProtectedPaths,
     pub client_rpc: Option<Arc<crate::client::ClientRpc>>,
+    compiled: policy::CompiledPolicy,
     surface_signatures: Mutex<HashMap<String, String>>,
 }
 
@@ -55,6 +55,10 @@ impl Proxy {
             })
             .collect();
         let dlp = Dlp::new(config.dlp.max_scan_bytes, config.dlp.detectors.clone());
+        let compiled = policy::CompiledPolicy::compile(&config).unwrap_or_else(|error| {
+            tracing::error!(%error, "policy compilation failed; denying every call");
+            policy::CompiledPolicy::fail_closed(&config)
+        });
         let mut upstreams = UpstreamManager::with_options(
             config.defaults.list_timeout_ms,
             config.defaults.call_timeout_ms,
@@ -106,6 +110,7 @@ impl Proxy {
             audit: AuditLog::new(audit_path.clone()),
             protected,
             client_rpc: None,
+            compiled,
             surface_signatures: Mutex::new(HashMap::new()),
         }
     }
@@ -243,7 +248,11 @@ impl Proxy {
                     continue;
                 };
                 let read_only = self.lockfile.tool_is_read_only(server, name);
-                if !policy::allowed(config, name, read_only) {
+                if !self
+                    .compiled
+                    .server(server)
+                    .is_some_and(|compiled| compiled.allowed(name, read_only))
+                {
                     continue;
                 }
                 // Forward only the fields covered by the lockfile. Anything
@@ -537,8 +546,7 @@ impl Proxy {
         }
         let denied = {
             let session = self.session.lock().await;
-            taint::should_deny(
-                &self.config.taint,
+            self.compiled.taint().should_deny(
                 &session,
                 &self.config.labels_for(server),
                 server,
@@ -623,7 +631,11 @@ impl Proxy {
                     );
                     return protocol::error_response(id, -32001, "invalid file resource URI");
                 };
-                if !policy::resource_path_allowed(config, &path) {
+                if !self
+                    .compiled
+                    .server(server)
+                    .is_some_and(|compiled| compiled.resource_path_allowed(config, &path))
+                {
                     self.audit_denied(
                         "read",
                         Some(server),
@@ -913,8 +925,7 @@ impl Proxy {
     async fn confirmation(&self, server: &str, tool: &str) -> bool {
         let should_confirm = {
             let session = self.session.lock().await;
-            taint::should_confirm(
-                &self.config.taint,
+            self.compiled.taint().should_confirm(
                 &session,
                 &self.config.labels_for(server),
                 server,
@@ -1004,14 +1015,17 @@ impl Proxy {
                 "tool missing or changed in enforced lockfile; run `mcp-policyproxy lock init --config <policy>` after reviewing the server",
             );
         }
-        if !policy::allowed(config, tool, annotations_read_only) {
+        let Some(compiled) = self.compiled.server(server) else {
+            self.audit_denied("call", Some(server), Some(tool), "unknown server denied");
+            return protocol::error_response(id, -32001, "unknown server denied");
+        };
+        if !compiled.allowed(tool, annotations_read_only) {
             self.audit_denied("call", Some(server), Some(tool), "tool denied by policy");
             return protocol::error_response(id, -32001, "tool denied by policy");
         }
         let taint_denied = {
             let session = self.session.lock().await;
-            taint::should_deny(
-                &self.config.taint,
+            self.compiled.taint().should_deny(
                 &session,
                 &self.config.labels_for(server),
                 server,
@@ -1038,7 +1052,7 @@ impl Proxy {
             Ok((safe, redactions)) => (safe, redactions),
             Err(response) => return response,
         };
-        if !policy::constraints_allow(config, tool, &final_args) {
+        if !compiled.constraints_allow(config, tool, &final_args) {
             self.audit_denied(
                 "call",
                 Some(server),
@@ -1097,7 +1111,7 @@ impl Proxy {
                     && inbound.redactions >= inbound.fingerprints.len();
                 // Per-tool taint acquisition (SPEC §3.4) is applied
                 // happens-before the response reaches the client.
-                let taint_on_labels = taint::labels_from_taint_on(config, tool, &args);
+                let taint_on_labels = compiled.taint_on_labels(tool, &args);
                 {
                     let mut session = self.session.lock().await;
                     crate::policy::record_response_taint(
@@ -1175,8 +1189,9 @@ impl Proxy {
                     {
                         continue;
                     }
-                    if !policy::allowed(config, name, self.lockfile.tool_is_read_only(server, name))
-                    {
+                    if !self.compiled.server(server).is_some_and(|compiled| {
+                        compiled.allowed(name, self.lockfile.tool_is_read_only(server, name))
+                    }) {
                         continue;
                     }
                     result.push(SearchTool {
