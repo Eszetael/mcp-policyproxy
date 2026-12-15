@@ -12,6 +12,11 @@ use unicode_normalization::UnicodeNormalization;
 
 type HmacSha256 = Hmac<Sha256>;
 
+pub(crate) const DEFAULT_DECODE_DEPTH: usize = decode::DEFAULT_DECODE_DEPTH;
+/// Explicit byte limit used when a caller has no policy config at hand
+/// (matches the default `dlp.max_scan_bytes`).
+pub(crate) const DEFAULT_MAX_SCAN_BYTES: usize = 2 * 1024 * 1024;
+
 #[derive(Clone)]
 pub struct Dlp {
     key: [u8; 32],
@@ -46,7 +51,7 @@ struct Detection {
 
 impl Dlp {
     pub fn new(max_scan_bytes: usize, detectors: Vec<String>) -> Self {
-        Self::with_decode_depth(max_scan_bytes, detectors, decode::DEFAULT_DECODE_DEPTH)
+        Self::with_decode_depth(max_scan_bytes, detectors, DEFAULT_DECODE_DEPTH)
     }
 
     pub fn with_decode_depth(
@@ -107,17 +112,7 @@ impl Dlp {
         }
         let mut matched = false;
         self.walk_fingerprints(value, fingerprints, &mut matched);
-        if matched {
-            return true;
-        }
-        // The whole serialized blob can itself be base64 or URL encoded
-        // (e.g. an opaque resource cover), so check it as one candidate.
-        let blob = value.to_string();
-        self.text_has_known_fingerprint(&blob, fingerprints)
-    }
-
-    fn decoded_candidates(&self, input: &str) -> decode::DecodedCandidates {
-        decode::decode_candidates(input, self.decode_depth, self.max_scan_bytes)
+        matched
     }
 
     fn walk_fingerprints(&self, value: &Value, fingerprints: &HashSet<String>, matched: &mut bool) {
@@ -149,18 +144,20 @@ impl Dlp {
     }
 
     fn text_has_known_fingerprint(&self, input: &str, fingerprints: &HashSet<String>) -> bool {
-        let decoded = self.decoded_candidates(input);
+        let normalized = normalize(input);
+        let decoded =
+            decode::decode_candidates(&normalized, self.decode_depth, self.max_scan_bytes);
         if decoded.budget_exceeded {
             return true;
         }
-        let mut candidates = decoded.candidates;
-        let normalized = normalize(input);
-        if !candidates.iter().any(|candidate| candidate == &normalized) {
-            candidates.insert(0, normalized.clone());
-        }
-        for candidate in candidates {
+        for candidate in decoded.candidates {
             for detection in secret_matches_direct(&candidate, &self.detectors) {
-                if fingerprints.contains(&fingerprint(&self.key, &detection.secret)) {
+                if detection_matches_known(
+                    &self.key,
+                    &detection.detector,
+                    &detection.secret,
+                    fingerprints,
+                ) {
                     return true;
                 }
             }
@@ -201,9 +198,12 @@ impl Dlp {
                     let mut key_detections = 0;
                     let mut placeholder_count = 0;
                     for detection in &found {
-                        state
-                            .fingerprints
-                            .push(fingerprint(&self.key, &detection.secret));
+                        record_detection_fingerprint(
+                            &self.key,
+                            &detection.detector,
+                            &detection.secret,
+                            state.fingerprints,
+                        );
                         if !state.detectors.contains(&detection.detector) {
                             state.detectors.push(detection.detector.clone());
                         }
@@ -236,9 +236,12 @@ impl Dlp {
         }
         *state.detections += found.len();
         for detection in &found {
-            state
-                .fingerprints
-                .push(fingerprint(&self.key, &detection.secret));
+            record_detection_fingerprint(
+                &self.key,
+                &detection.detector,
+                &detection.secret,
+                state.fingerprints,
+            );
             if !state.detectors.contains(&detection.detector) {
                 state.detectors.push(detection.detector.clone());
             }
@@ -286,6 +289,58 @@ fn fingerprint(key: &[u8], secret: &str) -> String {
     let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts any key size");
     mac.update(secret.as_bytes());
     format!("{:x}", mac.finalize().into_bytes())
+}
+
+/// Normalized fingerprint form required by the DLP plan: whitespace removed;
+/// lowercase for `db_url` (scheme/host/user case) and all-hex values.
+fn normalized_secret_form(detector: &str, secret: &str) -> String {
+    let mut normalized = secret
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect::<String>();
+    if detector == "db_url"
+        || (!normalized.is_empty() && normalized.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    {
+        normalized.make_ascii_lowercase();
+    }
+    normalized
+}
+
+fn detection_fingerprints(key: &[u8], detector: &str, secret: &str) -> (String, Option<String>) {
+    let raw = fingerprint(key, secret);
+    let normalized = fingerprint(key, &normalized_secret_form(detector, secret));
+    if normalized == raw {
+        (raw, None)
+    } else {
+        (raw, Some(normalized))
+    }
+}
+
+fn record_detection_fingerprint(
+    key: &[u8],
+    detector: &str,
+    secret: &str,
+    fingerprints: &mut Vec<String>,
+) {
+    let (raw, normalized) = detection_fingerprints(key, detector, secret);
+    if !fingerprints.contains(&raw) {
+        fingerprints.push(raw);
+    }
+    if let Some(normalized) = normalized
+        && !fingerprints.contains(&normalized)
+    {
+        fingerprints.push(normalized);
+    }
+}
+
+fn detection_matches_known(
+    key: &[u8],
+    detector: &str,
+    secret: &str,
+    fingerprints: &HashSet<String>,
+) -> bool {
+    let (raw, normalized) = detection_fingerprints(key, detector, secret);
+    fingerprints.contains(&raw) || normalized.is_some_and(|form| fingerprints.contains(&form))
 }
 
 /// Replace every detected secret, preserving the original bytes of the
@@ -353,22 +408,26 @@ fn detect_all(
     let mut found = secret_matches_direct_with_spans(&normalized, enabled, unchanged);
     let mut seen = found
         .iter()
-        .map(|detection| (detection.detector.clone(), detection.secret.clone()))
+        .map(|detection| {
+            (
+                detection.detector.clone(),
+                normalized_secret_form(&detection.detector, &detection.secret),
+            )
+        })
         .collect::<HashSet<_>>();
-    let decoded = decode::decode_candidates(input, decode_depth, max_scan_bytes);
+    let decoded = decode::decode_candidates(&normalized, decode_depth, max_scan_bytes);
     if decoded.budget_exceeded {
         *budget_exceeded = true;
     }
-    let mut candidates = decoded.candidates;
-    if !candidates.iter().any(|candidate| candidate == &normalized) {
-        candidates.insert(0, normalized.clone());
-    }
-    for candidate in candidates {
+    for candidate in decoded.candidates {
         if candidate == normalized {
             continue;
         }
         for detection in secret_matches_direct(&candidate, enabled) {
-            let key = (detection.detector.clone(), detection.secret.clone());
+            let key = (
+                detection.detector.clone(),
+                normalized_secret_form(&detection.detector, &detection.secret),
+            );
             if seen.insert(key) {
                 found.push(Detection {
                     detector: detection.detector,
@@ -381,10 +440,24 @@ fn detect_all(
     found
 }
 
-/// Direct + decoded candidate strings (bounded multi-layer BFS, default depth
-/// 3). The first entry is the normalized original.
+/// Decoded candidates with the budget flag exposed so policy checks can fail
+/// closed. The input is normalized once; `decode_depth`/`max_scan_bytes` are
+/// passed explicitly by the caller.
+pub(crate) fn decoded_candidates_bounded(
+    input: &str,
+    decode_depth: usize,
+    max_scan_bytes: usize,
+) -> (Vec<String>, bool) {
+    let normalized = normalize(input);
+    let decoded = decode::decode_candidates(&normalized, decode_depth, max_scan_bytes);
+    (decoded.candidates, decoded.budget_exceeded)
+}
+
+/// Direct + decoded candidate strings (default depth 3 and the default scan
+/// byte limit). Prefer `decoded_candidates_bounded` when a budget failure must
+/// be propagated.
 pub fn decoded_candidates(input: &str) -> Vec<String> {
-    decode::decode_candidates(input, decode::DEFAULT_DECODE_DEPTH, usize::MAX).candidates
+    decoded_candidates_bounded(input, DEFAULT_DECODE_DEPTH, DEFAULT_MAX_SCAN_BYTES).0
 }
 
 fn secret_matches_direct_with_spans(
@@ -636,7 +709,19 @@ mod tests {
             ("hex_colon", hex_with_separator(secret, ':')),
             ("hex_space", hex_with_separator(secret, ' ')),
             ("split_lines", "AKIAIOSFOD\nNN7EXAMPLE".to_owned()),
+            (
+                "split_lines_in_sentence",
+                "token AKIAIOSFOD\nNN7EXAMPLE done".to_owned(),
+            ),
+            (
+                "split_lines_surrounded_by_lines",
+                "token\nAKIAIOSFOD\nNN7EXAMPLE\ndone".to_owned(),
+            ),
             ("concat", r#""AKIAIOSFOD" + "NN7EXAMPLE""#.to_owned()),
+            (
+                "concat_single_quotes",
+                "'AKIAIOSFOD' + 'NN7EXAMPLE'".to_owned(),
+            ),
             ("base64", base64),
             ("base64_mime76", mime76),
             ("base64_pem64", pem64),
@@ -659,6 +744,67 @@ mod tests {
                 "{label}: encoded form survived redaction: {scan:?}"
             );
         }
+    }
+
+    #[test]
+    fn detects_concatenated_pem_key_longer_than_token_window() {
+        let body = "A".repeat(400);
+        let concatenated = format!(
+            "\"-----BEGIN PRIVATE KEY-----\\n\" + \"{body}\" + \"\\n-----END PRIVATE KEY-----\""
+        );
+        let d = Dlp::new(1 << 20, all_detectors());
+        let scan = d.scan(&serde_json::json!({"text": concatenated}), true);
+        assert!(scan.detections >= 1, "{scan:?}");
+        assert!(scan.redactions >= 1, "{scan:?}");
+        assert!(scan.value.to_string().contains("[REDACTED:private_key:"));
+        assert!(!scan.value.to_string().contains("BEGIN PRIVATE KEY"));
+    }
+
+    #[test]
+    fn fingerprints_match_normalized_forms_and_ignore_multifield_budget() {
+        let d = Dlp::new(1 << 20, all_detectors());
+        let pem = "-----BEGIN PRIVATE KEY-----\nAAAA\nBBBB\n-----END PRIVATE KEY-----";
+        let seen = d.scan(&serde_json::json!({"key": pem}), false);
+        let fingerprints = seen.fingerprints.into_iter().collect::<HashSet<_>>();
+        let pem_crlf = pem.replace('\n', "\r\n");
+        assert!(
+            d.contains_known_fingerprint(&serde_json::json!({"key": pem_crlf}), &fingerprints),
+            "PEM LF/CRLF normalization must match"
+        );
+        let db = d.scan(
+            &serde_json::json!({"url": "MYSQL://ROOT:PW@DB.IO/PROD"}),
+            false,
+        );
+        assert_eq!(db.detections, 1);
+        let db_fingerprints = db.fingerprints.into_iter().collect::<HashSet<_>>();
+        assert!(
+            d.contains_known_fingerprint(
+                &serde_json::json!({"url": "mysql://root:pw@db.io/prod"}),
+                &db_fingerprints
+            ),
+            "db_url case normalization must match"
+        );
+
+        // Many fields with independent short base64 tokens must not trip the
+        // whole-value candidate budget and cause a dlp:fingerprint false positive.
+        let unrelated = d
+            .scan(&serde_json::json!({"token": "AKIAIOSFODNN7EXAMPLE"}), false)
+            .fingerprints
+            .into_iter()
+            .collect::<HashSet<_>>();
+        let mut fields = serde_json::Map::new();
+        for index in 0..70 {
+            fields.insert(
+                format!("f{index}"),
+                serde_json::json!("YWFhYWFhYWFhYWFhYWFh"),
+            );
+        }
+        let value = serde_json::Value::Object(fields);
+        assert!(
+            !d.contains_known_fingerprint(&value, &unrelated),
+            "multifield JSON caused a fingerprint false positive"
+        );
+        assert!(!d.scan(&value, true).oversized);
     }
 
     #[test]

@@ -38,10 +38,24 @@ pub struct CompiledServerPolicy {
     deny_tools: Vec<GlobMatcher>,
     arg_constraints: Vec<CompiledArgConstraint>,
     taint_on: Vec<CompiledTaintOn>,
+    decode_depth: usize,
+    max_scan_bytes: usize,
 }
 
 impl CompiledServerPolicy {
     pub fn compile(server: &ServerConfig) -> Result<Self, String> {
+        Self::compile_with_limits(
+            server,
+            crate::dlp::DEFAULT_DECODE_DEPTH,
+            crate::dlp::DEFAULT_MAX_SCAN_BYTES,
+        )
+    }
+
+    pub fn compile_with_limits(
+        server: &ServerConfig,
+        decode_depth: usize,
+        max_scan_bytes: usize,
+    ) -> Result<Self, String> {
         let allow_tools = server
             .allow_tools
             .iter()
@@ -76,6 +90,8 @@ impl CompiledServerPolicy {
             deny_tools,
             arg_constraints,
             taint_on,
+            decode_depth: decode_depth.clamp(1, 4),
+            max_scan_bytes,
         })
     }
 
@@ -87,6 +103,8 @@ impl CompiledServerPolicy {
             deny_tools: Vec::new(),
             arg_constraints: Vec::new(),
             taint_on: Vec::new(),
+            decode_depth: crate::dlp::DEFAULT_DECODE_DEPTH,
+            max_scan_bytes: crate::dlp::DEFAULT_MAX_SCAN_BYTES,
         }
     }
 
@@ -148,17 +166,25 @@ impl CompiledServerPolicy {
                 else {
                     return Some(rule());
                 };
-                if candidates
-                    .iter()
-                    .any(|candidate| constraint_regex_matches(&constraint.deny_regex, candidate))
-                {
-                    return Some(rule());
+                for candidate in &candidates {
+                    match constraint_regex_matches(
+                        &constraint.deny_regex,
+                        candidate,
+                        self.decode_depth,
+                        self.max_scan_bytes,
+                    ) {
+                        Ok(true) | Err(()) => return Some(rule()),
+                        Ok(false) => {}
+                    }
                 }
                 continue;
             }
-            if decoded_candidates(&text)
-                .iter()
-                .any(|candidate| constraint.deny_regex.is_match(candidate))
+            let (candidates, budget_exceeded) =
+                decoded_candidates_with_limits(&text, self.decode_depth, self.max_scan_bytes);
+            if budget_exceeded
+                || candidates
+                    .iter()
+                    .any(|candidate| constraint.deny_regex.is_match(candidate))
             {
                 return Some(rule());
             }
@@ -202,13 +228,20 @@ impl CompiledServerPolicy {
             return Some("resource_uri".into());
         };
         for (index, constraint) in self.arg_constraints.iter().enumerate() {
-            if candidates
-                .iter()
-                .any(|candidate| constraint_regex_matches(&constraint.deny_regex, candidate))
-            {
-                return Some(format!(
-                    "arg_constraints[{server_id}/resources/read#{index}]"
-                ));
+            for candidate in &candidates {
+                match constraint_regex_matches(
+                    &constraint.deny_regex,
+                    candidate,
+                    self.decode_depth,
+                    self.max_scan_bytes,
+                ) {
+                    Ok(true) | Err(()) => {
+                        return Some(format!(
+                            "arg_constraints[{server_id}/resources/read#{index}]"
+                        ));
+                    }
+                    Ok(false) => {}
+                }
             }
         }
         None
@@ -304,8 +337,12 @@ impl CompiledPolicy {
     pub fn compile(config: &Config) -> Result<Self, String> {
         let mut servers = BTreeMap::new();
         for (name, server) in &config.servers {
-            let compiled = CompiledServerPolicy::compile(server)
-                .map_err(|error| format!("server {name}: {error}"))?;
+            let compiled = CompiledServerPolicy::compile_with_limits(
+                server,
+                usize::from(config.dlp.decode_depth),
+                config.dlp.max_scan_bytes,
+            )
+            .map_err(|error| format!("server {name}: {error}"))?;
             servers.insert(name.clone(), compiled);
         }
         let taint = crate::taint::CompiledTaint::compile(&config.taint)?;
@@ -407,18 +444,34 @@ fn collect_resolved_candidates(path: &Path, candidates: &mut Vec<String>) {
 
 /// Match a path constraint against one candidate in every separator spelling.
 /// Candidates use `/`; on Windows a rule written with native `\` separators
-/// must still match, and vice versa.
-fn constraint_regex_matches(regex: &regex::Regex, candidate: &str) -> bool {
-    if decoded_candidates(candidate)
-        .iter()
-        .any(|candidate| regex.is_match(candidate))
-    {
-        return true;
+/// must still match, and vice versa. `Err(())` means the decoding budget was
+/// exceeded and the caller must fail closed.
+fn constraint_regex_matches(
+    regex: &regex::Regex,
+    candidate: &str,
+    decode_depth: usize,
+    max_scan_bytes: usize,
+) -> Result<bool, ()> {
+    let (candidates, budget_exceeded) =
+        decoded_candidates_with_limits(candidate, decode_depth, max_scan_bytes);
+    if budget_exceeded {
+        return Err(());
     }
-    cfg!(windows)
-        && decoded_candidates(&candidate.replace('/', "\\"))
-            .iter()
-            .any(|candidate| regex.is_match(candidate))
+    if candidates.iter().any(|candidate| regex.is_match(candidate)) {
+        return Ok(true);
+    }
+    if cfg!(windows) {
+        let replaced = candidate.replace('/', "\\");
+        let (candidates, budget_exceeded) =
+            decoded_candidates_with_limits(&replaced, decode_depth, max_scan_bytes);
+        if budget_exceeded {
+            return Err(());
+        }
+        if candidates.iter().any(|candidate| regex.is_match(candidate)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn constraint_targets_path(pointer: &str, tool: &str) -> bool {
@@ -1660,8 +1713,13 @@ pub fn resource_path_allowed(server: &ServerConfig, path: &str) -> bool {
 
 /// Candidate strings evaluated by policy checks: the raw value plus the
 /// bounded multi-layer decoding pipeline (NFKC/zero-width normalization,
-/// percent, base64 incl. line-wrapped, hex, split-line windows).
-pub fn decoded_candidates(value: &str) -> Vec<String> {
+/// percent, base64 incl. line-wrapped, hex, split-line windows). Returns the
+/// decoding-budget flag so callers fail closed.
+fn decoded_candidates_with_limits(
+    value: &str,
+    decode_depth: usize,
+    max_scan_bytes: usize,
+) -> (Vec<String>, bool) {
     use std::collections::HashSet;
 
     let mut candidates = Vec::new();
@@ -1672,10 +1730,23 @@ pub fn decoded_candidates(value: &str) -> Vec<String> {
         }
     };
     push(value.to_owned());
-    for candidate in crate::dlp::decoded_candidates(value) {
+    let (decoded, budget_exceeded) =
+        crate::dlp::decoded_candidates_bounded(value, decode_depth, max_scan_bytes);
+    for candidate in decoded {
         push(candidate);
     }
-    candidates
+    (candidates, budget_exceeded)
+}
+
+/// Default-limit wrapper kept for library callers; policy enforcement uses
+/// `decoded_candidates_with_limits` with the configured limits.
+pub fn decoded_candidates(value: &str) -> Vec<String> {
+    decoded_candidates_with_limits(
+        value,
+        crate::dlp::DEFAULT_DECODE_DEPTH,
+        crate::dlp::DEFAULT_MAX_SCAN_BYTES,
+    )
+    .0
 }
 
 pub fn record_response_taint(session: &mut Session, labels: &[String], fingerprints: &[String]) {
@@ -1896,6 +1967,32 @@ mod tests {
             &bases
         ));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn constraint_path_fails_closed_when_decode_budget_is_exceeded() {
+        let server = ServerConfig {
+            arg_constraints: vec![crate::config::ArgConstraint {
+                tool: "echo".into(),
+                pointer: "/text".into(),
+                deny_regex: "NEVERMATCH".into(),
+            }],
+            ..ServerConfig::default()
+        };
+        let args = json!({"text": "QUtJQUlPU0ZPRE5ON0VYQU1QTEU="});
+        let tiny_budget = CompiledServerPolicy::compile_with_limits(&server, 3, 10).unwrap();
+        assert!(
+            tiny_budget
+                .constraint_violation(&server, "srv", "echo", &args)
+                .is_some(),
+            "budget overflow must fail closed"
+        );
+        let enough_budget = CompiledServerPolicy::compile_with_limits(&server, 3, 4096).unwrap();
+        assert!(
+            enough_budget
+                .constraint_violation(&server, "srv", "echo", &args)
+                .is_none()
+        );
     }
 
     #[test]

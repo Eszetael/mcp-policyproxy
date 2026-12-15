@@ -653,13 +653,14 @@ impl Proxy {
                 "secret detected in outbound arguments",
             ));
         }
+        // Fingerprints were already computed by the outbound DLP scan above;
+        // compare them without holding the session lock during any decoding.
         let known_secret = {
             let session = self.session.lock().await;
-            self.dlp
-                .contains_known_fingerprint(params, &session.secret_fingerprints)
-                || self
-                    .dlp
-                    .contains_known_fingerprint(&outbound.value, &session.secret_fingerprints)
+            outbound
+                .fingerprints
+                .iter()
+                .any(|fingerprint| session.secret_fingerprints.contains(fingerprint))
         };
         if known_secret {
             self.audit_denied(

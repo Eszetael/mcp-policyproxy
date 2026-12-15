@@ -23,9 +23,10 @@ pub(crate) struct DecodedCandidates {
     pub budget_exceeded: bool,
 }
 
-/// BFS over decoded candidates. The first candidate is the normalized input.
-/// When a budget is exceeded the partial result is returned with
-/// `budget_exceeded = true` (callers fail closed).
+/// BFS over decoded candidates. The input MUST already be normalized with
+/// `dlp::normalize`; the first candidate in the result is that normalized
+/// input unchanged. When a budget is exceeded the partial result is returned
+/// with `budget_exceeded = true` (callers fail closed).
 pub(crate) fn decode_candidates(
     input: &str,
     max_depth: usize,
@@ -33,7 +34,7 @@ pub(crate) fn decode_candidates(
 ) -> DecodedCandidates {
     let max_depth = max_depth.clamp(1, 4);
     let max_decoded_bytes = input.len().saturating_mul(4);
-    let normalized = super::normalize(input);
+    let normalized = input.to_owned();
     let mut result = DecodedCandidates {
         candidates: vec![normalized.clone()],
         budget_exceeded: false,
@@ -157,65 +158,74 @@ fn legacy_transformations(text: &str) -> Vec<String> {
     out
 }
 
+fn push_decoded(
+    out: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+    original: &str,
+    candidate: &str,
+) {
+    if !candidate.is_empty() && candidate != original && seen.insert(candidate.to_owned()) {
+        out.push(candidate.to_owned());
+    }
+}
+
+fn is_base64_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=' | b'-' | b'_')
+}
+
+fn decode_base64_into(
+    source: &str,
+    original: &str,
+    out: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) {
+    if source.len() < REGEX_TOKEN_MIN || !source.bytes().all(is_base64_byte) {
+        return;
+    }
+    for engine in [
+        &base64::engine::general_purpose::STANDARD,
+        &base64::engine::general_purpose::STANDARD_NO_PAD,
+        &base64::engine::general_purpose::URL_SAFE,
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+    ] {
+        if let Ok(bytes) = engine.decode(source)
+            && let Ok(decoded) = std::str::from_utf8(&bytes)
+        {
+            push_decoded(out, seen, original, decoded);
+            break;
+        }
+    }
+}
+
 /// All one-layer transformations of a candidate (already normalized results
 /// are normalized by the caller).
 fn transformations(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    let mut push = |candidate: String| {
-        if !candidate.is_empty() && candidate != text && seen.insert(candidate.clone()) {
-            out.push(candidate);
-        }
-    };
 
     // Percent decoding.
     if text.contains('%')
         && let Ok(decoded) = urlencoding::decode(text)
     {
-        push(decoded.into_owned());
+        push_decoded(&mut out, &mut seen, text, &decoded);
     }
 
-    // Base64: whole value, long tokens and MIME/PEM line-wrapped blocks.
-    let mut base64_sources: Vec<String> = Vec::new();
-    if text.len() >= REGEX_TOKEN_MIN {
-        base64_sources.push(text.to_owned());
-    }
+    // Base64: whole value (only if the whole buffer is base64 bytes), long
+    // tokens and MIME/PEM line-wrapped blocks.
+    decode_base64_into(text, text, &mut out, &mut seen);
     for token in base64_tokens(text) {
-        base64_sources.push(token);
+        decode_base64_into(token, text, &mut out, &mut seen);
     }
     for joined in line_wrapped_base64(text) {
-        base64_sources.push(joined);
-    }
-    let mut seen_sources = HashSet::new();
-    for source in base64_sources {
-        if source.len() < REGEX_TOKEN_MIN || !seen_sources.insert(source.clone()) {
-            continue;
-        }
-        for engine in [
-            &base64::engine::general_purpose::STANDARD,
-            &base64::engine::general_purpose::STANDARD_NO_PAD,
-            &base64::engine::general_purpose::URL_SAFE,
-            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-        ] {
-            if let Ok(bytes) = engine.decode(&source)
-                && let Ok(decoded) = std::str::from_utf8(&bytes)
-            {
-                push(decoded.to_owned());
-                break;
-            }
-        }
+        decode_base64_into(&joined, text, &mut out, &mut seen);
     }
 
     // Hex: contiguous [0-9a-fA-F]{40,} and pair-separated (: or space).
-    for token in hex_tokens(text) {
-        if let Some(decoded) = hex_decode(&token) {
-            push(decoded);
-        }
-    }
+    decode_hex_into(text, text, &mut out, &mut seen);
 
     // Split-line and string-concatenation windows near a detector prefix.
     for compact in compact_windows(text) {
-        push(compact);
+        push_decoded(&mut out, &mut seen, text, &compact);
     }
 
     out
@@ -224,7 +234,7 @@ fn transformations(text: &str) -> Vec<String> {
 /// Long base64-looking substrings inside a larger text. Pure hex tokens
 /// (>= 40 chars) are left to the hex transform so SHA-256 values and
 /// Cargo.lock checksums are not double-decoded as base64.
-fn base64_tokens(input: &str) -> Vec<String> {
+fn base64_tokens(input: &str) -> impl Iterator<Item = &str> + '_ {
     static TOKENS: OnceLock<Regex> = OnceLock::new();
     let pattern = TOKENS.get_or_init(|| {
         Regex::new(r"[A-Za-z0-9_+/\-]{20,}={0,2}").expect("static base64 token regex")
@@ -235,14 +245,14 @@ fn base64_tokens(input: &str) -> Vec<String> {
         .filter(|token| token.len() >= REGEX_TOKEN_MIN)
         .filter(|token| {
             !(token.len() >= 40
-                && token.len() % 2 == 0
+                && token.len().is_multiple_of(2)
                 && token.bytes().all(|byte| byte.is_ascii_hexdigit()))
         })
-        .map(str::to_owned)
-        .collect()
 }
 
 /// Join MIME 76 / PEM 64 line-wrapped base64 blocks before decoding.
+/// Leading/trailing spaces and tabs are trimmed; while a block is open, the
+/// final line may be as short as one character (e.g. URL-safe NO_PAD).
 fn line_wrapped_base64(input: &str) -> Vec<String> {
     let mut results = Vec::new();
     let mut run = String::new();
@@ -253,6 +263,7 @@ fn line_wrapped_base64(input: &str) -> Vec<String> {
             && run_lines[..run_lines.len() - 1]
                 .iter()
                 .all(|length| *length == 64 || *length == 76)
+            && run_lines.last().is_some_and(|length| *length >= 1)
         {
             results.push(std::mem::take(run));
         } else {
@@ -262,11 +273,10 @@ fn line_wrapped_base64(input: &str) -> Vec<String> {
     };
     for segment in input.split_inclusive('\n') {
         let line = segment.strip_suffix('\n').unwrap_or(segment);
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        let base64ish = line.len() >= 4
-            && line.bytes().all(|byte| {
-                byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=' | b'-' | b'_')
-            });
+        let line = line.trim_matches([' ', '\t', '\r']);
+        let base64ish = !line.is_empty()
+            && line.bytes().all(is_base64_byte)
+            && (!run_lines.is_empty() || line.len() >= 4);
         if base64ish {
             run.push_str(line);
             run_lines.push(line.len());
@@ -278,7 +288,7 @@ fn line_wrapped_base64(input: &str) -> Vec<String> {
     results
 }
 
-fn hex_tokens(input: &str) -> Vec<String> {
+fn decode_hex_into(input: &str, original: &str, out: &mut Vec<String>, seen: &mut HashSet<String>) {
     static CONTIGUOUS: OnceLock<Regex> = OnceLock::new();
     static SEPARATED: OnceLock<Regex> = OnceLock::new();
     let contiguous = CONTIGUOUS
@@ -287,24 +297,19 @@ fn hex_tokens(input: &str) -> Vec<String> {
         Regex::new(r"(?:[0-9a-fA-F]{2}(?::| )){19,}[0-9a-fA-F]{2}")
             .expect("static separated hex regex")
     });
-    let mut tokens = Vec::new();
     for found in contiguous.find_iter(input) {
-        let text = found.as_str();
-        if text.len() % 2 == 0 {
-            tokens.push(text.to_owned());
+        let token = found.as_str();
+        if token.len().is_multiple_of(2)
+            && let Some(decoded) = hex_decode(token)
+        {
+            push_decoded(out, seen, original, &decoded);
         }
     }
     for found in separated.find_iter(input) {
-        let text = found.as_str();
-        let compact = text
-            .chars()
-            .filter(|character| *character != ':' && *character != ' ')
-            .collect::<String>();
-        if compact.len() >= 40 && compact.len() % 2 == 0 {
-            tokens.push(compact);
+        if let Some(decoded) = hex_decode_separated(found.as_str()) {
+            push_decoded(out, seen, original, &decoded);
         }
     }
-    tokens
 }
 
 fn hex_decode(text: &str) -> Option<String> {
@@ -317,6 +322,26 @@ fn hex_decode(text: &str) -> Option<String> {
         let high = (pair[0] as char).to_digit(16)?;
         let low = (pair[1] as char).to_digit(16)?;
         decoded.push(((high << 4) | low) as u8);
+    }
+    String::from_utf8(decoded).ok()
+}
+
+fn hex_decode_separated(text: &str) -> Option<String> {
+    let mut decoded = Vec::with_capacity(text.len() / 2);
+    let mut high: Option<u8> = None;
+    for byte in text.bytes() {
+        if byte == b':' || byte == b' ' {
+            continue;
+        }
+        let nibble = (byte as char).to_digit(16)? as u8;
+        if let Some(high) = high.take() {
+            decoded.push((high << 4) | nibble);
+        } else {
+            high = Some(nibble);
+        }
+    }
+    if high.is_some() || decoded.len() < 20 {
+        return None;
     }
     String::from_utf8(decoded).ok()
 }
@@ -358,19 +383,37 @@ fn prefixes_automaton() -> &'static AhoCorasick {
     })
 }
 
-/// Candidate with whitespace stripped (and `" + "` string concatenation
-/// removed) for windows where a detector prefix is close to a line break or
-/// concatenation. Only applied near a detector prefix to keep benign text
-/// from being over-expanded.
+/// Candidates for windows where a detector prefix is close to a line break or
+/// string concatenation. Line breaks are removed with only surrounding
+/// spaces/tabs (`[ \t]*[\r\n]+[ \t]*`), preserving spaces inside lines so word
+/// boundaries survive; matching `"..." + "..."` and `'...' + '...'`
+/// concatenations are joined. Prefix-start candidates keep word boundaries
+/// when another word precedes the prefix on an earlier line.
 fn compact_windows(input: &str) -> Vec<String> {
     if input.len() < 8 || !(input.contains('\n') || input.contains('\r') || input.contains('+')) {
         return Vec::new();
     }
     static CONCAT: OnceLock<Regex> = OnceLock::new();
-    let concat = CONCAT.get_or_init(|| Regex::new(r#""\s*\+\s*""#).expect("concat regex"));
+    static LINEBREAK: OnceLock<Regex> = OnceLock::new();
+    let concat =
+        CONCAT.get_or_init(|| Regex::new(r#""\s*\+\s*"|'\s*\+\s*'"#).expect("concat regex"));
+    let linebreak =
+        LINEBREAK.get_or_init(|| Regex::new(r"[ \t]*[\r\n]+[ \t]*").expect("line-break regex"));
     let mut results = Vec::new();
     let mut seen = HashSet::new();
+    let push = |candidate: String, results: &mut Vec<String>, seen: &mut HashSet<String>| {
+        if !candidate.is_empty()
+            && candidate != input
+            && seen.insert(candidate.clone())
+            && results.len() < MAX_CANDIDATES
+        {
+            results.push(candidate);
+        }
+    };
     for found in prefixes_automaton().find_iter(input).take(MAX_CANDIDATES) {
+        if results.len() >= MAX_CANDIDATES {
+            break;
+        }
         let start = floor_boundary(input, found.start());
         let end = ceil_boundary(input, found.end());
         let near_start = floor_boundary(input, start.saturating_sub(LINE_PREFIX_DISTANCE));
@@ -381,16 +424,49 @@ fn compact_windows(input: &str) -> Vec<String> {
         if !has_line_break && !has_concat {
             continue;
         }
+        // PEM blocks are much longer than tokens; use a wider window for them.
+        let matched_prefix = &input[found.start()..found.end()];
+        let extra = if matched_prefix.eq_ignore_ascii_case("-----BEGIN") {
+            8192
+        } else {
+            512
+        };
         let window_start = floor_boundary(input, start.saturating_sub(32));
-        let window_end = ceil_boundary(input, (end + 256).min(input.len()));
+        let window_end = ceil_boundary(input, (end + extra).min(input.len()));
         let window = &input[window_start..window_end];
         let without_concat = concat.replace_all(window, "");
-        let compact = without_concat
-            .chars()
-            .filter(|character| !character.is_whitespace())
-            .collect::<String>();
-        if !compact.is_empty() && compact != input && seen.insert(compact.clone()) {
-            results.push(compact);
+        let joined = linebreak.replace_all(&without_concat, "");
+        push(joined.into_owned(), &mut results, &mut seen);
+
+        // Candidates starting exactly at the detector prefix (and cumulative
+        // across following lines) so a preceding word cannot destroy `\b`.
+        let prefix_end = ceil_boundary(input, (start + extra).min(input.len()));
+        let prefix_slice = &input[start..prefix_end];
+        let prefix_without_concat = concat.replace_all(prefix_slice, "");
+        let prefix_joined = linebreak.replace_all(&prefix_without_concat, "");
+        push(prefix_joined.into_owned(), &mut results, &mut seen);
+        let mut cumulative = String::new();
+        for (index, segment) in prefix_slice.split_inclusive('\n').enumerate() {
+            if index >= 16 {
+                break;
+            }
+            let ended_with_newline = segment.ends_with('\n');
+            let line = segment
+                .strip_suffix('\n')
+                .unwrap_or(segment)
+                .trim_end_matches('\r');
+            let mut piece = concat.replace_all(line, "").into_owned();
+            if ended_with_newline {
+                piece = piece.trim_end_matches([' ', '\t']).to_owned();
+            }
+            if index > 0 {
+                piece = piece.trim_start_matches([' ', '\t']).to_owned();
+            }
+            cumulative.push_str(&piece);
+            push(cumulative.clone(), &mut results, &mut seen);
+            if cumulative.len() >= extra {
+                break;
+            }
         }
     }
     results
@@ -437,6 +513,53 @@ mod tests {
                 decoded.candidates
             );
         }
+    }
+
+    #[test]
+    fn line_wrapped_base64_handles_short_last_line_and_indent() {
+        // 58 bytes -> 78 base64url chars without padding: 76 + 2.
+        let plain = format!("AKIAIOSFODNN7EXAMPLE{}", "x".repeat(38));
+        assert_eq!(plain.len(), 58);
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(plain.as_bytes());
+        assert_eq!(encoded.len(), 78);
+        let mut wrapped = String::new();
+        wrapped.push_str(&encoded[..76]);
+        wrapped.push('\n');
+        wrapped.push_str(&encoded[76..]);
+        let decoded = decode_candidates(&wrapped, 3, 1 << 20);
+        assert!(!decoded.budget_exceeded);
+        assert!(
+            decoded
+                .candidates
+                .iter()
+                .any(|candidate| candidate == &plain),
+            "{:?}",
+            decoded.candidates
+        );
+
+        // Indented (spaces/tabs) 76-column block.
+        let plain2 = format!("AKIAIOSFODNN7EXAMPLE{}", "y".repeat(70));
+        let encoded2 = base64::engine::general_purpose::STANDARD.encode(plain2.as_bytes());
+        let mut indented = String::new();
+        for (index, chunk) in encoded2.as_bytes().chunks(76).enumerate() {
+            if index % 2 == 0 {
+                indented.push_str("    ");
+            } else {
+                indented.push('\t');
+            }
+            indented.push_str(std::str::from_utf8(chunk).unwrap());
+            indented.push_str("  \r\n");
+        }
+        let decoded = decode_candidates(&indented, 3, 1 << 20);
+        assert!(!decoded.budget_exceeded);
+        assert!(
+            decoded
+                .candidates
+                .iter()
+                .any(|candidate| candidate == &plain2),
+            "{:?}",
+            decoded.candidates
+        );
     }
 
     #[test]

@@ -331,7 +331,9 @@ previously observed secrets are also caught after multi-layer decoding.
 Candidates include percent, base64 (standard/URL-safe, whole values, tokens
 and 64/76-column line-wrapped blocks), hex (lower/upper and `:`/space-separated
 pairs) and split-line/`" + "` concatenation windows. Decoding is a bounded BFS
-(`dlp.decode_depth`, default `3`, range `1..=4`; `1` caps at one layer) with a
+(`dlp.decode_depth`, default `3`, range `1..=4`; `1` restores the v0.1
+single-layer behaviour: percent + whole/contiguous base64 only, without hex,
+line-wrapped/base64-line or split-line/concatenation windows) with a
 hard budget (`max_candidates` 64, `4 × input` decoded bytes and
 `max_scan_bytes`); exceeding the budget fails closed (taint `secret_seen` /
 DLP limit denial). Oversized payloads are rejected and taint the session.
