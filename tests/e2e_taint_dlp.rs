@@ -1276,6 +1276,14 @@ async fn opt_in_pii_detectors_work_through_proxy_block_redact_and_taint_only() {
             "{detector} leaked raw value: {logged}"
         );
     }
+    let block_audit = fs::read_to_string(block_harness.proxy.audit.path()).unwrap_or_default();
+    let redact_audit = fs::read_to_string(redact_harness.proxy.audit.path()).unwrap_or_default();
+    for (detector, sample) in &samples {
+        assert!(
+            !block_audit.contains(sample) && !redact_audit.contains(sample),
+            "audit.jsonl leaked raw {detector} value"
+        );
+    }
 
     // Inbound redact email in a response preserves surrounding text.
     let inbound_redact = harness(|config| {

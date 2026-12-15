@@ -45,7 +45,8 @@ dlp:
   # entropy:
   #   min_len: 32          # >= 32 characters, whitespace-free token
   #   threshold_bits: 4.5  # Shannon entropy threshold in bits/char (0, 8]
-  # WARNING: entropy is noisy; use it with outbound-only scanning.
+  # WARNING: entropy is noisy and dlp.detectors applies to both directions;
+  # enabling it can falsely taint secret_seen on inbound responses.
   # WARNING: email with inbound_mode: redact can corrupt file edits; prefer
   # inbound_mode: taint_only when enabling email.
 

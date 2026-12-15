@@ -503,6 +503,22 @@ servers:
         assert!(entropy(31, "4.5").validate().is_err());
         assert!(entropy(32, "0").validate().is_err());
         assert!(entropy(32, "8.1").validate().is_err());
+        assert!(entropy(32, "-1").validate().is_err());
+        assert!(entropy(32, "-0.1").validate().is_err());
+        assert!(
+            serde_saphyr::from_str::<Config>(
+                "version: 1\ndlp:\n  detectors: [entropy]\n  entropy:\n    threshold_bits: .nan\n"
+            )
+            .map_or(true, |config| config.validate().is_err()),
+            "NaN entropy threshold must be rejected"
+        );
+        assert!(
+            serde_saphyr::from_str::<Config>(
+                "version: 1\ndlp:\n  detectors: [entropy]\n  entropy:\n    min_lenght: 40\n"
+            )
+            .is_err(),
+            "unknown dlp.entropy fields must fail closed"
+        );
         assert!(parse("  detectors: [not_a_detector]\n").validate().is_err());
     }
 

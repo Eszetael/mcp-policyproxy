@@ -326,13 +326,16 @@ fn fingerprint(key: &[u8], secret: &str) -> String {
 }
 
 /// Normalized fingerprint form required by the DLP plan: whitespace removed;
-/// lowercase for `db_url` (scheme/host/user case) and all-hex values.
+/// card hyphens removed so separator variants share a fingerprint; lowercase
+/// for `db_url` (scheme/host/user case), `email` and all-hex values.
 fn normalized_secret_form(detector: &str, secret: &str) -> String {
     let mut normalized = secret
         .chars()
-        .filter(|character| !character.is_whitespace())
+        .filter(|character| {
+            !character.is_whitespace() && !(detector == "credit_card" && *character == '-')
+        })
         .collect::<String>();
-    if matches!(detector, "db_url" | "iban")
+    if matches!(detector, "db_url" | "iban" | "email")
         || (!normalized.is_empty() && normalized.bytes().all(|byte| byte.is_ascii_hexdigit()))
     {
         normalized.make_ascii_lowercase();
@@ -396,10 +399,34 @@ fn redact_text(original: &str, found: &[Detection], key: &[u8]) -> String {
                     .map(|(start, end)| (start, end, &detection.detector))
             })
             .collect::<Vec<_>>();
-        spans.sort_by_key(|(start, _, _)| *start);
+        if spans.iter().any(|(start, end, _)| {
+            start > end
+                || *end > original.len()
+                || !original.is_char_boundary(*start)
+                || !original.is_char_boundary(*end)
+        }) {
+            return whole_string_placeholder(found, key);
+        }
+        // Sort by start, then longest span first so overlapping detections
+        // (e.g. entropy + a credential detector on the same token) merge into
+        // one union span instead of falling back to a whole-string redaction.
+        spans.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| right.1.cmp(&left.1)));
+        let mut merged = Vec::with_capacity(spans.len());
+        for (start, end, detector) in spans {
+            if let Some(last) = merged.last_mut() {
+                let last: &mut (usize, usize, &str) = last;
+                if start < last.1 {
+                    if end > last.1 {
+                        last.1 = end;
+                    }
+                    continue;
+                }
+            }
+            merged.push((start, end, detector));
+        }
         let mut output = String::with_capacity(original.len());
         let mut cursor = 0usize;
-        for (start, end, detector) in spans {
+        for (start, end, detector) in merged {
             if start < cursor || end > original.len() {
                 return whole_string_placeholder(found, key);
             }
@@ -594,8 +621,10 @@ fn secret_matches_direct(
 fn find_emails(input: &str, found: &mut Vec<Detection>, keep_spans: bool) {
     static EMAIL: OnceLock<Regex> = OnceLock::new();
     let pattern = EMAIL.get_or_init(|| {
-        Regex::new(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,63}\b")
-            .expect("static email regex")
+        Regex::new(
+            r"(?-u)\b[A-Za-z0-9._%+\-]+@(?:[A-Za-z0-9](?:[A-Za-z0-9\-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,63}\b",
+        )
+        .expect("static email regex")
     });
     for matched in pattern.find_iter(input) {
         push_match(
@@ -629,27 +658,137 @@ fn luhn_valid(digits: &str) -> bool {
     sum.is_multiple_of(10)
 }
 
+fn card_boundary_ok(input: &str, start: usize, end: usize) -> bool {
+    let before_alnum = input[..start]
+        .chars()
+        .next_back()
+        .is_some_and(|character| character.is_ascii_alphanumeric());
+    let after_alnum = input[end..]
+        .chars()
+        .next()
+        .is_some_and(|character| character.is_ascii_alphanumeric());
+    !before_alnum && !after_alnum
+}
+
 fn find_credit_cards(input: &str, found: &mut Vec<Detection>, keep_spans: bool) {
-    static CARD: OnceLock<Regex> = OnceLock::new();
-    let pattern = CARD.get_or_init(|| {
-        Regex::new(r"\b[0-9](?:[ -]?[0-9]){12,18}\b").expect("static credit-card regex")
-    });
-    for matched in pattern.find_iter(input) {
-        let digits = matched
-            .as_str()
-            .chars()
-            .filter(|character| character.is_ascii_digit())
-            .collect::<String>();
-        if (13..=19).contains(&digits.len()) && luhn_valid(&digits) {
-            push_match(
-                found,
-                "credit_card",
-                matched.as_str(),
-                matched.start(),
-                matched.end(),
-                keep_spans,
-            );
+    static GROUPS: OnceLock<Regex> = OnceLock::new();
+    let pattern = GROUPS
+        .get_or_init(|| Regex::new(r"(?-u)[0-9]+").expect("static credit-card digit-group regex"));
+    let groups = pattern.find_iter(input).collect::<Vec<_>>();
+    // Candidate card spans: (start, end, digit count, digits).
+    let mut candidates: Vec<(usize, usize, usize, String)> = Vec::new();
+    let mut sequence_start = 0usize;
+    while sequence_start < groups.len() {
+        let mut sequence_end = sequence_start;
+        while sequence_end + 1 < groups.len() {
+            let between = &input[groups[sequence_end].end()..groups[sequence_end + 1].start()];
+            if between.len() == 1 && matches!(between.as_bytes()[0], b' ' | b'-') {
+                sequence_end += 1;
+            } else {
+                break;
+            }
         }
+        let sequence = &groups[sequence_start..=sequence_end];
+        for first in 0..sequence.len() {
+            let mut digit_count = 0usize;
+            let mut separator: Option<u8> = None;
+            for last in first..sequence.len() {
+                digit_count += sequence[last].as_str().len();
+                if last > first {
+                    let between = input.as_bytes()
+                        [sequence[last - 1].end()..sequence[last].start()]
+                        .first()
+                        .copied()
+                        .unwrap_or_default();
+                    match separator {
+                        None => separator = Some(between),
+                        Some(existing) if existing != between => break,
+                        _ => {}
+                    }
+                }
+                if digit_count > 19 {
+                    break;
+                }
+                if digit_count < 13 {
+                    continue;
+                }
+                let start = sequence[first].start();
+                let end = sequence[last].end();
+                if !card_boundary_ok(input, start, end) {
+                    continue;
+                }
+                // Never glue a contiguous 13-19 digit card to neighboring
+                // space/hyphen separated CVV, date or prefix groups.
+                if last > first
+                    && sequence[first..=last].iter().any(|group| {
+                        let digits = group.as_str();
+                        (13..=19).contains(&digits.len()) && luhn_valid(digits)
+                    })
+                {
+                    continue;
+                }
+                let digits = sequence[first..=last]
+                    .iter()
+                    .map(|group| group.as_str())
+                    .collect::<String>();
+                if digits.bytes().all(|byte| byte == b'0') {
+                    continue;
+                }
+                if luhn_valid(&digits) {
+                    candidates.push((start, end, digit_count, digits));
+                }
+            }
+        }
+        sequence_start = sequence_end + 1;
+    }
+    if candidates.is_empty() {
+        return;
+    }
+    // Weighted interval scheduling over candidate spans: maximize redacted
+    // digit count, breaking ties toward later candidates so a real card is
+    // preferred over an accidental Luhn-valid prefix window.
+    candidates.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0)));
+    let mut best = vec![0usize; candidates.len() + 1];
+    let mut take = vec![false; candidates.len() + 1];
+    let mut previous = vec![0usize; candidates.len()];
+    for (index, candidate) in candidates.iter().enumerate() {
+        let mut compatible = 0usize;
+        for earlier in (0..index).rev() {
+            if candidates[earlier].1 <= candidate.0 {
+                compatible = earlier + 1;
+                break;
+            }
+        }
+        previous[index] = compatible;
+        let with_current = best[compatible] + candidate.2;
+        if with_current >= best[index] {
+            best[index + 1] = with_current;
+            take[index + 1] = true;
+        } else {
+            best[index + 1] = best[index];
+        }
+    }
+    let mut selected = Vec::new();
+    let mut cursor = candidates.len();
+    while cursor > 0 {
+        if take[cursor] {
+            selected.push(cursor - 1);
+            cursor = previous[cursor - 1];
+        } else {
+            cursor -= 1;
+        }
+    }
+    selected.sort_by_key(|index| candidates[*index].0);
+    for index in selected {
+        let (start, end, _, _) = &candidates[index];
+        push_match(
+            found,
+            "credit_card",
+            &input[*start..*end],
+            *start,
+            *end,
+            keep_spans,
+        );
     }
 }
 
@@ -774,34 +913,55 @@ fn iban_mod97_valid(iban: &str) -> bool {
 }
 
 fn find_ibans(input: &str, found: &mut Vec<Detection>, keep_spans: bool) {
-    static IBAN: OnceLock<Regex> = OnceLock::new();
-    let pattern = IBAN.get_or_init(|| {
-        Regex::new(r"(?i)\b[A-Z]{2}[0-9]{2}(?: ?[A-Z0-9]){11,30}\b").expect("static IBAN regex")
+    static IBAN_START: OnceLock<Regex> = OnceLock::new();
+    let pattern = IBAN_START.get_or_init(|| {
+        Regex::new(r"(?-u)\b[A-Za-z]{2}[0-9]{2}").expect("static IBAN start regex")
     });
     for matched in pattern.find_iter(input) {
-        let compact = matched
-            .as_str()
-            .chars()
-            .filter(|character| !character.is_whitespace())
-            .collect::<String>()
-            .to_ascii_uppercase();
-        if compact.len() < 15 {
+        let start = matched.start();
+        let country = matched.as_str()[..2].to_ascii_uppercase();
+        let Some(expected) = iban_country_length(&country) else {
+            continue;
+        };
+        // Collect exactly the expected number of alphanumeric characters
+        // starting at this candidate. At most one space is allowed between
+        // alphanumeric characters; anything else aborts this candidate only,
+        // so a false prefix such as "AB12" cannot swallow a later real IBAN.
+        let mut compact = String::with_capacity(expected);
+        let mut end = start;
+        let mut pending_space = false;
+        let mut invalid = false;
+        for (offset, character) in input[start..].char_indices() {
+            if compact.len() == expected {
+                break;
+            }
+            if character.is_ascii_alphanumeric() {
+                compact.push(character.to_ascii_uppercase());
+                pending_space = false;
+                end = start + offset + character.len_utf8();
+            } else if character == ' ' && !pending_space && !compact.is_empty() {
+                pending_space = true;
+            } else {
+                invalid = true;
+                break;
+            }
+        }
+        if invalid || compact.len() != expected {
             continue;
         }
-        let country = &compact[..2];
-        if iban_country_length(country) != Some(compact.len()) {
+        if input[end..]
+            .chars()
+            .next()
+            .is_some_and(|character| character.is_ascii_alphanumeric())
+        {
+            continue;
+        }
+        if iban_country_length(&compact[..2]) != Some(compact.len()) {
             continue;
         }
         let rearranged = format!("{}{}", &compact[4..], &compact[..4]);
         if iban_mod97_valid(&rearranged) {
-            push_match(
-                found,
-                "iban",
-                matched.as_str(),
-                matched.start(),
-                matched.end(),
-                keep_spans,
-            );
+            push_match(found, "iban", &input[start..end], start, end, keep_spans);
         }
     }
 }
@@ -856,7 +1016,10 @@ fn find_entropy_tokens(
     static TOKENS: OnceLock<Regex> = OnceLock::new();
     let pattern = TOKENS.get_or_init(|| Regex::new(r"\S+").expect("static entropy token regex"));
     let min_len = settings.min_len.max(32);
-    let threshold = if settings.threshold_bits.is_finite() && settings.threshold_bits > 0.0 {
+    let threshold = if settings.threshold_bits.is_finite()
+        && settings.threshold_bits > 0.0
+        && settings.threshold_bits <= 8.0
+    {
         settings.threshold_bits
     } else {
         EntropySettings::default().threshold_bits
@@ -1332,6 +1495,82 @@ mod tests {
     }
 
     #[test]
+    fn credit_card_detected_next_to_cvv_date_and_prefix_groups() {
+        let d = Dlp::new(1 << 20, vec!["credit_card".into()]);
+        for (text, expected) in [
+            ("4111 1111 1111 1111 123", "4111 1111 1111 1111 123"),
+            ("4111111111111111 123", "4111111111111111 123"),
+            ("4111 1111 1111 1111 12/28", "4111 1111 1111 1111 12/28"),
+            ("1 4111 1111 1111 1111", "1 4111 1111 1111 1111"),
+            (
+                "order 1234 4111 1111 1111 1111",
+                "order 1234 4111 1111 1111 1111",
+            ),
+            ("4111-1111-1111-1111 123", "4111-1111-1111-1111 123"),
+        ] {
+            let scan = d.scan(&serde_json::json!({"text": text}), true);
+            assert_eq!(scan.detections, 1, "missed card in {expected:?}: {scan:?}");
+            let redacted = scan.value["text"].as_str().unwrap();
+            assert!(redacted.contains("[REDACTED:credit_card:"), "{redacted}");
+            assert!(!redacted.contains("4111"), "{redacted}");
+        }
+        // Trivial all-zero digit string must not pass as a card.
+        let zeros = d.scan(&serde_json::json!({"text":"0000 0000 0000 0000"}), true);
+        assert_eq!(zeros.detections, 0, "{zeros:?}");
+    }
+
+    #[test]
+    fn normalized_fingerprints_share_card_separators_and_email_case() {
+        let card = Dlp::new(1 << 20, vec!["credit_card".into()]);
+        let seen = card.scan(&serde_json::json!({"card":"4111-1111-1111-1111"}), false);
+        let fingerprints = seen.fingerprints.into_iter().collect::<HashSet<_>>();
+        for variant in [
+            "4111-1111-1111-1111",
+            "4111 1111 1111 1111",
+            "4111111111111111",
+        ] {
+            assert!(
+                card.contains_known_fingerprint(
+                    &serde_json::json!({"data": variant}),
+                    &fingerprints
+                ),
+                "card fingerprint missed separator variant {variant}"
+            );
+        }
+        let email = Dlp::new(1 << 20, vec!["email".into()]);
+        let seen = email.scan(&serde_json::json!({"mail":"Alice@Example.com"}), false);
+        let fingerprints = seen.fingerprints.into_iter().collect::<HashSet<_>>();
+        for variant in [
+            "Alice@Example.com",
+            "alice@example.com",
+            "ALICE@EXAMPLE.COM",
+        ] {
+            assert!(
+                email.contains_known_fingerprint(
+                    &serde_json::json!({"data": variant}),
+                    &fingerprints
+                ),
+                "email fingerprint missed case variant {variant}"
+            );
+        }
+    }
+
+    #[test]
+    fn overlapping_entropy_and_credential_spans_preserve_surrounding_text() {
+        let token = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        let d = Dlp::new(1 << 20, vec!["github".into(), "entropy".into()]);
+        let scan = d.scan(
+            &serde_json::json!({"text": format!("before {token} after")}),
+            true,
+        );
+        assert!(scan.detections >= 2, "{scan:?}");
+        let redacted = scan.value["text"].as_str().unwrap();
+        assert!(redacted.starts_with("before [REDACTED:"), "{redacted}");
+        assert!(redacted.ends_with(" after"), "{redacted}");
+        assert!(!redacted.contains(token), "{redacted}");
+    }
+
+    #[test]
     fn pesel_validator_checks_checksum_and_date() {
         let d = Dlp::new(1 << 20, vec!["pesel".into()]);
         assert_eq!(pesel_with_checksum("4405140135"), "44051401359");
@@ -1342,10 +1581,29 @@ mod tests {
             let redacted = scan.value["pesel"].as_str().unwrap();
             assert!(redacted.starts_with("[REDACTED:pesel:"), "{redacted}");
         }
+        // 29 February 2000 is valid (leap year divisible by 400).
+        let valid_leap_2000 = pesel_with_checksum("0022290000");
+        let scan = d.scan(&serde_json::json!({"pesel": valid_leap_2000}), true);
+        assert_eq!(
+            scan.detections, 1,
+            "missed valid leap-day PESEL {valid_leap_2000}: {scan:?}"
+        );
         let invalid_checksum = "44051401358";
         let invalid_date = pesel_with_checksum("4413010000");
         let invalid_month_93 = pesel_with_checksum("4493010000");
-        for invalid in [invalid_checksum, &invalid_date, &invalid_month_93] {
+        let invalid_day_zero = pesel_with_checksum("4405000000");
+        let invalid_april_31 = pesel_with_checksum("4404310000");
+        let invalid_feb_29_1900 = pesel_with_checksum("0002290000");
+        let invalid_feb_29_2001 = pesel_with_checksum("0122290000");
+        for invalid in [
+            invalid_checksum.to_owned(),
+            invalid_date,
+            invalid_month_93,
+            invalid_day_zero,
+            invalid_april_31,
+            invalid_feb_29_1900,
+            invalid_feb_29_2001,
+        ] {
             let scan = d.scan(&serde_json::json!({"pesel": invalid}), true);
             assert_eq!(
                 scan.detections, 0,
@@ -1362,12 +1620,38 @@ mod tests {
             "DE89370400440532013000",
             "FR1420041010050500013M02606",
             "NL91ABNA0417164300",
+            "PL61109010140000071219812874",
+            "PL61 1090 1014 0000 0712 1981 2874",
             "GB82 WEST 1234 5698 7654 32",
         ] {
             let scan = d.scan(&serde_json::json!({"iban": valid}), true);
             assert_eq!(scan.detections, 1, "missed valid IBAN {valid}: {scan:?}");
             let redacted = scan.value["iban"].as_str().unwrap();
             assert!(redacted.starts_with("[REDACTED:iban:"), "{redacted}");
+        }
+        for (text, prefix, suffix) in [
+            (
+                "Send to GB82WEST12345698765432 today",
+                "Send to [REDACTED:iban:",
+                " today",
+            ),
+            ("DE89 3704 0044 0532 0130 00 EUR", "[REDACTED:iban:", " EUR"),
+            (
+                "ref AB12 GB82WEST12345698765432",
+                "ref AB12 [REDACTED:iban:",
+                "",
+            ),
+            (
+                "Transfer PL61 1090 1014 0000 0712 1981 2874 now",
+                "Transfer [REDACTED:iban:",
+                " now",
+            ),
+        ] {
+            let scan = d.scan(&serde_json::json!({"text": text}), true);
+            assert_eq!(scan.detections, 1, "missed IBAN in {text:?}: {scan:?}");
+            let redacted = scan.value["text"].as_str().unwrap();
+            assert!(redacted.starts_with(prefix), "{text}: {redacted}");
+            assert!(redacted.ends_with(suffix), "{text}: {redacted}");
         }
         for invalid in [
             "GB83WEST12345698765432",
@@ -1459,6 +1743,34 @@ mod tests {
         );
         let scan = strict.scan(&serde_json::json!({"text": high}), true);
         assert_eq!(scan.detections, 0, "{scan:?}");
+
+        // Out-of-range library thresholds (including > 8.0) fall back to the
+        // default threshold instead of disabling or weakening detection.
+        let fallback = Dlp::with_settings(
+            1 << 20,
+            vec!["entropy".into()],
+            3,
+            EntropySettings {
+                min_len: 32,
+                threshold_bits: 9.0,
+            },
+        );
+        let scan = fallback.scan(&serde_json::json!({"text": high}), true);
+        assert_eq!(scan.detections, 1, "{scan:?}");
+    }
+
+    #[test]
+    fn email_detector_rejects_malformed_domains() {
+        let d = Dlp::new(1 << 20, vec!["email".into()]);
+        for text in ["a@..com", "a@-b.com", "a@b-.com"] {
+            let scan = d.scan(&serde_json::json!({"text": text}), true);
+            assert_eq!(
+                scan.detections, 0,
+                "accepted malformed email {text}: {scan:?}"
+            );
+        }
+        let scan = d.scan(&serde_json::json!({"text":"ok@sub.example.com"}), true);
+        assert_eq!(scan.detections, 1, "{scan:?}");
     }
 
     #[test]

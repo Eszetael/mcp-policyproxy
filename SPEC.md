@@ -19,7 +19,6 @@
 - **Deferred cleanly to v0.2:**
   - Inbound Streamable HTTP server (`axum`/`tower`) and reverse bridge (`2026-07-28` client → `2025-11-25` upstream) + `subscriptions/listen` (avoids stateless HTTP session-taint ambiguity in v0.1).
   - Interactive TTY / out-of-band CLI `approve` flow (impossible safely over `stdio`).
-  - Opt-in PII & loose entropy detectors (`email`, `credit_card`, `pesel`, standalone Shannon entropy).
   - `lockfile.mode: warn` (v0.1 is strictly `enforce`).
   - Multi-layer decoding and domain allowlists.
 
@@ -111,10 +110,10 @@
 - **Pipeline:** `memchr` / `aho-corasick` prefix pre-filter → targeted linear `regex` confirmation (ReDoS-immune).
 - **v0.1 Default Detectors (High-Confidence Only — Zero Code False Positives):**
   - `aws` (`AKIA`/`ASIA` + 16 alnum), `github` (`ghp_`/`gho_`/`github_pat_`), `slack_xox` (`xox[bpr]-`), `anthropic` (`sk-ant-`), `openai_proj` (`sk-proj-`), `stripe` (`sk_live_`/`rk_live_`), `private_key` (PEM block body), `db_url` (non-localhost URI with embedded password).
-  - **Opt-in PII/entropy detectors (v0.2, disabled by default; enable explicitly in `dlp.detectors`):** `email`, `credit_card` (13–19 digits with optional spaces/hyphens, Luhn check), `pesel` (11 digits, checksum + valid date), `iban` (mod-97 + per-country length table), `entropy` (Shannon ≥ `dlp.entropy.threshold_bits` default 4.5, whitespace-free tokens ≥ `min_len` default 32, pure hex and UUIDs excluded). Same `[REDACTED:<detector>:<hmac8>]` placeholder and HMAC fingerprints; `entropy` is noisy (prefer outbound-only) and `email` with inbound `redact` can corrupt file edits (prefer `taint_only`).
+  - **Opt-in PII/entropy detectors (v0.2, disabled by default; enable explicitly in `dlp.detectors`):** `email`, `credit_card` (13–19 digits with optional spaces/hyphens, Luhn check), `pesel` (11 digits, checksum + valid date), `iban` (mod-97 + per-country length table), `entropy` (Shannon ≥ `dlp.entropy.threshold_bits` default 4.5, whitespace-free tokens ≥ `min_len` default 32, pure hex and UUIDs excluded). Same `[REDACTED:<detector>:<hmac8>]` placeholder and HMAC fingerprints. `dlp.detectors` applies to both directions, so `entropy` is noisy and can falsely taint inbound `secret_seen`; `email` with inbound `redact` can corrupt file edits (prefer `taint_only`).
 - **Keyed HMAC Redaction:** Replaces matches with `[REDACTED:<detector>:<hmac8>]` using a random per-session HMAC-SHA256 key (prevents offline brute-force oracle).
 - **Inbound vs Outbound:**
-  - Inbound (tool responses): configurable `taint_only` (safe for file edits — never corrupts source files) or `redact` (high-confidence secrets only).
+  - Inbound (tool responses): configurable `taint_only` (safe for file edits — never corrupts source files) or `redact` (redacts matches from every enabled detector, including opt-in ones).
   - Outbound (tool arguments): scans decoded JSON strings & keys with NFKC normalization + zero-width stripping + bounded multi-layer decode (`dlp.decode_depth`, default 3, range 1..=4; percent, base64 incl. 64/76-column line wrapping and URL-safe, hex lower/upper and `:`/space pairs, split-line/`" + "` windows) with hard budgets (64 candidates, `4 × input` decoded bytes, `max_scan_bytes`) + **per-value HMAC fingerprints** on every decoded/normalized candidate of secrets previously seen in responses.
 - **Latency & Size Budget:** Explicit `max_scan_bytes` (default `2 MiB`). Payloads exceeding `max_scan_bytes` or the decoding budget automatically taint `secret_seen` without unbounded scanning (fail-closed DLP limit denial outbound).
 

@@ -910,8 +910,8 @@ impl Proxy {
                     .secret_fingerprints
                     .extend(scan.fingerprints.iter().cloned());
                 let fully_redacted = self.config.dlp.inbound_mode == "redact"
-                    && !scan.fingerprints.is_empty()
-                    && scan.redactions >= scan.fingerprints.len();
+                    && scan.detections > 0
+                    && scan.redactions >= scan.detections;
                 if scan.oversized || (!scan.fingerprints.is_empty() && !fully_redacted) {
                     session.secret_seen = true;
                 }
@@ -1061,9 +1061,9 @@ impl Proxy {
                         session
                             .secret_fingerprints
                             .extend(scan.fingerprints.iter().cloned());
-                        if !scan.fingerprints.is_empty()
+                        if scan.detections > 0
                             && !(self.config.dlp.inbound_mode == "redact"
-                                && scan.redactions >= scan.fingerprints.len())
+                                && scan.redactions >= scan.detections)
                         {
                             session.secret_seen = true;
                         }
@@ -1449,8 +1449,8 @@ impl Proxy {
                     );
                 }
                 let all_redacted = self.config.dlp.inbound_mode == "redact"
-                    && !inbound.fingerprints.is_empty()
-                    && inbound.redactions >= inbound.fingerprints.len();
+                    && inbound.detections > 0
+                    && inbound.redactions >= inbound.detections;
                 // Per-tool taint acquisition (SPEC §3.4) is applied
                 // happens-before the response reaches the client.
                 let taint_on_labels = compiled.taint_on_labels(tool, &args);
@@ -1461,7 +1461,7 @@ impl Proxy {
                         &self.config.labels_for(server),
                         &inbound.fingerprints,
                     );
-                    session.secret_seen |= !inbound.fingerprints.is_empty() && !all_redacted;
+                    session.secret_seen |= inbound.detections > 0 && !all_redacted;
                     session.add_labels(taint_on_labels);
                     session
                         .secret_fingerprints

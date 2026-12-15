@@ -323,9 +323,9 @@ quarantine immediately. Unpinned `npx`/`uvx` invocations are flagged.
 
 ### DLP
 
-DLP uses per-process HMAC fingerprints and high-confidence credential patterns
-only: AWS, GitHub, Slack, Anthropic, OpenAI project, Stripe, private keys and
-credential-bearing database URLs. Every match in a value (and in JSON object
+DLP uses per-process HMAC fingerprints and, by default, high-confidence
+credential patterns: AWS, GitHub, Slack, Anthropic, OpenAI project, Stripe,
+private keys and credential-bearing database URLs. Every match in a value (and in JSON object
 keys) is detected and redacted, prefix pre-filtering is case-insensitive, and
 previously observed secrets are also caught after multi-layer decoding.
 Candidates include percent, base64 (standard/URL-safe, whole values, tokens
@@ -356,10 +356,13 @@ dlp:
     threshold_bits: 4.5  # (0, 8]
 ```
 
-Warnings: `entropy` is noisy on code and minified payloads — use it with
-outbound-only scanning. `email` with `inbound_mode: redact` rewrites file
-contents and can break file edits — prefer `inbound_mode: taint_only` when
-enabling `email` (or any PII detector) for responses.
+Warnings: `entropy` is noisy on code and minified payloads. `dlp.detectors`
+is a single list applied in both directions, so `entropy` also scans inbound
+(tool response) payloads and can falsely taint `secret_seen` even with
+`inbound_mode: taint_only`; enable it only if that risk is acceptable.
+`email` with `inbound_mode: redact` rewrites file contents and can break file
+edits — prefer `inbound_mode: taint_only` when enabling `email` (or any PII
+detector) for responses.
 
 ### Self-protect
 

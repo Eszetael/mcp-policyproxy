@@ -36,8 +36,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (mod-97 + country length table) and `entropy` (Shannon threshold with
   `dlp.entropy.min_len` >= 32 and `dlp.entropy.threshold_bits` in (0, 8],
   excluding pure hex and UUIDs). Same `[REDACTED:<detector>:<hmac8>]`
-  placeholders and HMAC fingerprints. `entropy` is noisy (prefer outbound
-  only); `email` with inbound `redact` copies can break file edits (prefer
+  placeholders and HMAC fingerprints. `dlp.detectors` applies to both
+  directions, so `entropy` is noisy and can falsely taint inbound
+  `secret_seen`; `email` with inbound `redact` can break file edits (prefer
   `taint_only`). Default v0.1 detector behaviour is unchanged.
 
 ### Changed
