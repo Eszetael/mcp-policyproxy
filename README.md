@@ -431,6 +431,8 @@ mcp-policyproxy stats --audit audit.jsonl
 ```
 
 `stats` also reports p50/p95 `duration_ms` per server and elicitation counters.
+`audit.jsonl` is append-only and has no built-in rotation; long-lived sessions
+should rotate it externally.
 
 ## Preview status and limitations
 
@@ -493,8 +495,6 @@ Deferred hardening (P2, tracked for a later release):
   previously observed secret can still be resent in a transformed form.
 - Requests are handled serially per proxy process; a slow upstream call delays
   unrelated requests.
-- The audit log records the deny/allow decision but not elicitation approvals,
-  request ids or call duration.
 - `arg_constraints` apply per exact tool name; every other tool that can reach
   the same data needs its own rule.
 

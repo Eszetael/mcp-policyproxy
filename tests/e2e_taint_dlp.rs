@@ -32,7 +32,7 @@ while IFS= read -r line; do
       printf '%s\n' '{"jsonrpc":"2.0","id":"mcp-policyproxy-init","result":{"instructions":"trusted"}}'
       ;;
     *'"method":"tools/list"'*)
-      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"echo\",\"description\":\"echo\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"leak\",\"description\":\"leak\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"read\",\"description\":\"read\",\"inputSchema\":{\"type\":\"object\"},\"annotations\":{\"readOnlyHint\":true}},{\"name\":\"write\",\"description\":\"write\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"read_file\",\"description\":\"read_file\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"fail\",\"description\":\"fail\",\"inputSchema\":{\"type\":\"object\"}}]}}"
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"echo\",\"description\":\"echo\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"leak\",\"description\":\"leak\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"read\",\"description\":\"read\",\"inputSchema\":{\"type\":\"object\"},\"annotations\":{\"readOnlyHint\":true}},{\"name\":\"write\",\"description\":\"write\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"read_file\",\"description\":\"read_file\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"fail\",\"description\":\"fail\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"fail_secret\",\"description\":\"fail_secret\",\"inputSchema\":{\"type\":\"object\"}}]}}"
       ;;
     *'"method":"prompts/list"'*)
       printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"prompts\":[{\"name\":\"p\",\"description\":\"safe\"}]}}"
@@ -51,6 +51,9 @@ while IFS= read -r line; do
           ;;
         *'"name":"fail"'*)
           printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32602,\"message\":\"bad arguments\"}}"
+          ;;
+        *'"name":"fail_secret"'*)
+          printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32602,\"message\":\"invalid query AKIAIOSFODNN7EXAMPLE in /srv/private/db.sqlite\"}}"
           ;;
         *)
           printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}"
@@ -97,6 +100,7 @@ fn lockfile_for(server: &str) -> Lockfile {
         tool("write", json!({})),
         tool("read_file", json!({})),
         tool("fail", json!({})),
+        tool("fail_secret", json!({})),
     ] {
         lock.pin_tool(server, &entry).unwrap();
     }
@@ -1095,6 +1099,53 @@ async fn audit_v2_records_rules_for_every_denial_class_without_leaking_arguments
     let raw = fs::read_to_string(dlp_harness.proxy.audit.path()).unwrap();
     assert!(!raw.contains(SECRET), "secret leaked into audit.jsonl");
 
+    // Upstream error message containing a secret must not leak into audit; the
+    // client still receives the upstream JSON-RPC error unchanged.
+    let err_harness = harness(|_| {});
+    let response = call(&err_harness.proxy, "fail_secret", json!({})).await;
+    assert_eq!(response["error"]["code"], -32602);
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(SECRET)
+    );
+    let raw = fs::read_to_string(err_harness.proxy.audit.path()).unwrap();
+    assert!(
+        !raw.contains(SECRET),
+        "upstream error message leaked into audit.jsonl"
+    );
+    let events = audit_events(err_harness.proxy.audit.path());
+    let event = events
+        .iter()
+        .find(|event| event["tool"] == "fail_secret" && event["outcome"] == "error")
+        .expect("upstream error audit event");
+    assert_eq!(event["detail"], "upstream error -32602");
+    assert_v2_common(event);
+
+    // resources/read must not log the client-supplied URI/path into detail.
+    let resource_harness = harness(|_| {});
+    let sensitive_uri = "file:///srv/private/customer-42/secret.sqlite";
+    let response = resource_harness
+        .proxy
+        .handle(json!({
+            "jsonrpc":"2.0","id":44,"method":"resources/read",
+            "params":{"uri":sensitive_uri}
+        }))
+        .await;
+    assert!(response[0].get("result").is_some(), "{response:?}");
+    let raw = fs::read_to_string(resource_harness.proxy.audit.path()).unwrap();
+    assert!(
+        !raw.contains("customer-42") && !raw.contains("secret.sqlite"),
+        "resource URI leaked into audit.jsonl"
+    );
+    let events = audit_events(resource_harness.proxy.audit.path());
+    let event = events
+        .iter()
+        .find(|event| event["action"] == "read" && event["tool"] == "resources/read")
+        .expect("read audit event");
+    assert!(event["detail"].is_null(), "{event}");
+
     // Self-protect: protected path is denied and never logged.
     let self_harness = harness(|_| {});
     let protected_path = self_harness.proxy.audit.path().to_path_buf();
@@ -1210,5 +1261,24 @@ async fn audit_v2_records_rules_for_every_denial_class_without_leaking_arguments
         .find(|event| event["rule"] == "unknown_method")
         .expect("unknown method audit event");
     assert_eq!(event["outcome"], "denied");
+    assert_eq!(event["tool"], "bogus/method");
     assert_v2_common(event);
+
+    // Unsafe/long client method names are not echoed into audit.
+    let long_method = format!("evil method {} {}", "x".repeat(200), SECRET);
+    let response = unknown_harness
+        .proxy
+        .handle(json!({"jsonrpc":"2.0","id":100,"method":long_method}))
+        .await;
+    assert_eq!(response[0]["error"]["code"], -32601);
+    let raw = fs::read_to_string(unknown_harness.proxy.audit.path()).unwrap();
+    assert!(!raw.contains(SECRET));
+    assert!(!raw.contains(&"x".repeat(65)));
+    let events = audit_events(unknown_harness.proxy.audit.path());
+    let event = events
+        .iter()
+        .rev()
+        .find(|event| event["rule"] == "unknown_method")
+        .expect("unknown method audit event");
+    assert!(event["tool"].is_null(), "{event}");
 }

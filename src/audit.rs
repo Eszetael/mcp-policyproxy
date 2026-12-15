@@ -146,7 +146,9 @@ impl AuditLog {
                 event.ts_ms = u64::try_from(now.as_millis()).unwrap_or(u64::MAX);
             }
         }
-        if let Some(parent) = self.path.parent() {
+        if let Some(parent) = self.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let mut options = OpenOptions::new();
@@ -299,6 +301,24 @@ mod tests {
         assert_eq!(event.schema, 2);
         assert!(event.timestamp > 0);
         assert!(event.ts_ms > 0);
+    }
+
+    #[test]
+    fn append_works_for_a_bare_relative_path_without_parent() {
+        let name = format!("audit-relative-test-{}.jsonl", std::process::id());
+        let path = PathBuf::from(&name);
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(path.clone());
+        let log = AuditLog::new(&path);
+        log.append(AuditEvent::new("call", "allowed")).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        let event: AuditEvent = serde_json::from_str(text.trim_end()).unwrap();
+        assert_eq!(event.schema, 2);
     }
 
     #[test]

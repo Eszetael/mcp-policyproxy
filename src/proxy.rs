@@ -51,6 +51,18 @@ fn apply_audit_context(event: &mut AuditEvent, ctx: Option<&AuditContext>) {
     }
 }
 
+/// Only short ASCII identifiers from client/upstream input may be written to
+/// `event.tool`; arbitrary method or tool names are dropped instead of being
+/// echoed into the audit log.
+fn safe_audit_identifier(value: &str) -> Option<&str> {
+    let safe = !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_.-/".contains(&byte));
+    safe.then_some(value)
+}
+
 fn session_labels_snapshot(session: &Session) -> Vec<String> {
     let mut labels = session.labels.iter().cloned().collect::<Vec<_>>();
     if session.secret_seen && !labels.iter().any(|label| label == "secret_seen") {
@@ -273,7 +285,7 @@ impl Proxy {
                     Some(&ctx),
                     "method",
                     None,
-                    Some(method),
+                    safe_audit_identifier(method),
                     "unknown method denied",
                     Some("unknown_method"),
                 );
@@ -366,7 +378,7 @@ impl Proxy {
                         ctx,
                         "quarantine",
                         Some(server),
-                        Some(name),
+                        safe_audit_identifier(name),
                         "reserved tool name",
                         Some("policy:reserved_tool_name"),
                     );
@@ -591,14 +603,23 @@ impl Proxy {
             .dlp
             .scan(params, self.config.dlp.outbound_mode == "redact");
         if outbound.oversized {
-            self.session.lock().await.secret_seen = true;
-            self.audit_denied(
+            let labels = {
+                let mut session = self.session.lock().await;
+                session.secret_seen = true;
+                session.add_labels(self.config.labels_for(server));
+                session_labels_snapshot(&session)
+            };
+            self.audit_denied_with(
                 Some(ctx),
                 "call",
                 Some(server),
                 Some(tool),
                 "arguments exceed DLP scan limit",
-                Some("dlp:limit"),
+                DenialDetails {
+                    rule: Some("dlp:limit"),
+                    elicitation: None,
+                    session_labels: labels,
+                },
             );
             return Err(protocol::error_response(
                 id.clone(),
@@ -797,10 +818,10 @@ impl Proxy {
                     );
                     return protocol::error_response(id, -32001, "invalid file resource URI");
                 };
-                let violation = self
-                    .compiled
-                    .server(server)
-                    .and_then(|compiled| compiled.resource_violation(config, server, &path));
+                let violation = match self.compiled.server(server) {
+                    Some(compiled) => compiled.resource_violation(config, server, &path),
+                    None => Some("policy:unknown_server".into()),
+                };
                 if let Some(rule) = violation {
                     self.audit_denied(
                         Some(ctx),
@@ -848,13 +869,17 @@ impl Proxy {
                 .call_with_upstream_id(server, config, method, safe_params, id.clone())
                 .await
             else {
-                self.audit_denied(
+                self.audit_denied_with(
                     Some(ctx),
                     "call",
                     Some(server),
                     Some(method),
                     "upstream unavailable",
-                    Some("upstream:unavailable"),
+                    DenialDetails {
+                        rule: Some("upstream:unavailable"),
+                        elicitation: confirmation.elicitation,
+                        session_labels: confirmation.session_labels,
+                    },
                 );
                 return protocol::error_response(id, -32001, "upstream unavailable");
             };
@@ -869,7 +894,7 @@ impl Proxy {
             let scan = self
                 .dlp
                 .scan(&raw, self.config.dlp.inbound_mode == "redact");
-            {
+            let labels_after_inbound = {
                 let mut session = self.session.lock().await;
                 session.add_labels(self.config.labels_for(server));
                 session
@@ -881,15 +906,20 @@ impl Proxy {
                 if scan.oversized || (!scan.fingerprints.is_empty() && !fully_redacted) {
                     session.secret_seen = true;
                 }
-            }
+                session_labels_snapshot(&session)
+            };
             if scan.oversized {
-                self.audit_denied(
+                self.audit_denied_with(
                     Some(ctx),
                     "call",
                     Some(server),
                     Some(method),
                     "upstream response exceeded DLP scan limit",
-                    Some("dlp:limit"),
+                    DenialDetails {
+                        rule: Some("dlp:limit"),
+                        elicitation: confirmation.elicitation,
+                        session_labels: labels_after_inbound,
+                    },
                 );
                 return protocol::error_response(
                     id,
@@ -900,22 +930,17 @@ impl Proxy {
             let mut response = response;
             response[payload_key] = scan.value;
             let is_error = payload_key == "error";
+            // Never log raw upstream error messages or the resource name/URI:
+            // only the numeric JSON-RPC code is safe for audit.
             let detail = if is_error {
-                response
-                    .get("error")
-                    .map(|error| {
-                        format!(
-                            "{name}: upstream error {}: {}",
-                            error.get("code").and_then(Value::as_i64).unwrap_or(0),
-                            error
-                                .get("message")
-                                .and_then(Value::as_str)
-                                .unwrap_or("unknown error")
-                        )
-                    })
-                    .or_else(|| Some(name.to_owned()))
+                response.get("error").map(|error| {
+                    format!(
+                        "upstream error {}",
+                        error.get("code").and_then(Value::as_i64).unwrap_or(0)
+                    )
+                })
             } else {
-                Some(name.to_owned())
+                None
             };
             let mut event = AuditEvent::new("read", if is_error { "error" } else { "allowed" });
             event.server = Some(server.into());
@@ -928,6 +953,7 @@ impl Proxy {
                 .elicitation
                 .map(|outcome| outcome.as_str().to_owned());
             event.rule = confirmation.rule;
+            event.session_labels = confirmation.session_labels;
             apply_audit_context(&mut event, Some(ctx));
             let _ = self.audit.append(event);
             return response;
@@ -957,7 +983,7 @@ impl Proxy {
                     None,
                     "method",
                     Some(&server),
-                    Some(method),
+                    safe_audit_identifier(method),
                     "server-to-client request denied",
                     Some("server_to_client"),
                 );
@@ -1403,7 +1429,7 @@ impl Proxy {
                         "upstream response exceeded DLP scan limit",
                         DenialDetails {
                             rule: Some("dlp:limit"),
-                            elicitation: None,
+                            elicitation: confirmation.elicitation,
                             session_labels: labels,
                         },
                     );
@@ -1433,15 +1459,13 @@ impl Proxy {
                         .extend(inbound.fingerprints.iter().cloned());
                 }
                 let is_error = response.get("result").is_none();
+                // Only the numeric code is safe for audit; raw upstream error
+                // messages may contain secrets, queries or file paths.
                 let detail = if is_error {
                     response.get("error").map(|error| {
                         format!(
-                            "upstream error {}: {}",
-                            error.get("code").and_then(Value::as_i64).unwrap_or(0),
-                            error
-                                .get("message")
-                                .and_then(Value::as_str)
-                                .unwrap_or("unknown error")
+                            "upstream error {}",
+                            error.get("code").and_then(Value::as_i64).unwrap_or(0)
                         )
                     })
                 } else {
@@ -1458,6 +1482,7 @@ impl Proxy {
                     .elicitation
                     .map(|outcome| outcome.as_str().to_owned());
                 event.rule = confirmation.rule;
+                event.session_labels = confirmation.session_labels;
                 apply_audit_context(&mut event, Some(ctx));
                 let _ = self.audit.append(event);
                 if is_error {
@@ -1471,13 +1496,17 @@ impl Proxy {
                 }
             }
             Err(error) => {
-                self.audit_denied(
+                self.audit_denied_with(
                     Some(ctx),
                     "call",
                     Some(server),
                     Some(tool),
                     "upstream failure",
-                    Some("upstream:failure"),
+                    DenialDetails {
+                        rule: Some("upstream:failure"),
+                        elicitation: confirmation.elicitation,
+                        session_labels: confirmation.session_labels,
+                    },
                 );
                 tracing::warn!(server, error = %error, "upstream call failed");
                 protocol::error_response(id, -32001, "upstream unavailable")
@@ -1577,3 +1606,24 @@ fn is_approved(response: Option<&Value>) -> bool {
 
 #[allow(dead_code)]
 fn _server_config(_: &ServerConfig) {}
+
+#[cfg(test)]
+mod tests {
+    use super::safe_audit_identifier;
+
+    #[test]
+    fn audit_identifiers_are_short_ascii_only() {
+        assert_eq!(
+            safe_audit_identifier("bogus/method.v1_x-2"),
+            Some("bogus/method.v1_x-2")
+        );
+        assert_eq!(safe_audit_identifier(""), None);
+        assert_eq!(safe_audit_identifier("has space"), None);
+        assert_eq!(safe_audit_identifier("zażółć"), None);
+        assert_eq!(safe_audit_identifier(&"a".repeat(65)), None);
+        assert_eq!(
+            safe_audit_identifier(&"a".repeat(64)),
+            Some("a".repeat(64).as_str())
+        );
+    }
+}

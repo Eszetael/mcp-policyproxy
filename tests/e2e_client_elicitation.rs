@@ -489,6 +489,13 @@ async fn confirm_elicitation_outcomes_are_recorded_in_audit_v2() {
     responder.await.unwrap();
     let event = last_call_event(dir.path());
     assert_elicitation_event(&event, "allowed", "approved");
+    assert!(
+        event["session_labels"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("private")),
+        "approved elicitation must keep session_labels: {event}"
+    );
     assert!(event["upstream_request_id"].is_string(), "{event}");
     assert!(event["upstream_ms"].is_number(), "{event}");
 
