@@ -39,6 +39,15 @@ dlp:
     - stripe
     - private_key
     - db_url
+  # Opt-in PII/entropy detectors (disabled by default). Enable explicitly:
+  # detectors: [aws, github, slack_xox, anthropic, openai_proj, stripe,
+  #             private_key, db_url, email, credit_card, pesel, iban, entropy]
+  # entropy:
+  #   min_len: 32          # >= 32 characters, whitespace-free token
+  #   threshold_bits: 4.5  # Shannon entropy threshold in bits/char (0, 8]
+  # WARNING: entropy is noisy; use it with outbound-only scanning.
+  # WARNING: email with inbound_mode: redact can corrupt file edits; prefer
+  # inbound_mode: taint_only when enabling email.
 
 taint:
   # Servers without explicit labels default to ["private", "egress"] (fail-closed)

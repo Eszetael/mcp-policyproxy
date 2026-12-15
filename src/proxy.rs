@@ -144,10 +144,14 @@ impl Proxy {
                 .into_owned()
             })
             .collect();
-        let dlp = Dlp::with_decode_depth(
+        let dlp = Dlp::with_settings(
             config.dlp.max_scan_bytes,
             config.dlp.detectors.clone(),
             usize::from(config.dlp.decode_depth),
+            crate::dlp::EntropySettings {
+                min_len: config.dlp.entropy.min_len,
+                threshold_bits: config.dlp.entropy.threshold_bits,
+            },
         );
         let compiled = policy::CompiledPolicy::compile(&config).unwrap_or_else(|error| {
             tracing::error!(%error, "policy compilation failed; denying every call");

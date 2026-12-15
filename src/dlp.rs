@@ -6,7 +6,7 @@ use rand::RngCore;
 use regex::Regex;
 use serde_json::Value;
 use sha2::Sha256;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 use unicode_normalization::UnicodeNormalization;
 
@@ -17,12 +17,29 @@ pub(crate) const DEFAULT_DECODE_DEPTH: usize = decode::DEFAULT_DECODE_DEPTH;
 /// (matches the default `dlp.max_scan_bytes`).
 pub(crate) const DEFAULT_MAX_SCAN_BYTES: usize = 2 * 1024 * 1024;
 
+/// Settings for the opt-in `entropy` detector.
+#[derive(Debug, Clone, Copy)]
+pub struct EntropySettings {
+    pub min_len: usize,
+    pub threshold_bits: f64,
+}
+
+impl Default for EntropySettings {
+    fn default() -> Self {
+        Self {
+            min_len: 32,
+            threshold_bits: 4.5,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Dlp {
     key: [u8; 32],
     max_scan_bytes: usize,
     detectors: Vec<String>,
     decode_depth: usize,
+    entropy: EntropySettings,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -59,6 +76,20 @@ impl Dlp {
         detectors: Vec<String>,
         decode_depth: usize,
     ) -> Self {
+        Self::with_settings(
+            max_scan_bytes,
+            detectors,
+            decode_depth,
+            EntropySettings::default(),
+        )
+    }
+
+    pub fn with_settings(
+        max_scan_bytes: usize,
+        detectors: Vec<String>,
+        decode_depth: usize,
+        entropy: EntropySettings,
+    ) -> Self {
         let mut key = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut key);
         Self {
@@ -66,6 +97,7 @@ impl Dlp {
             max_scan_bytes,
             detectors,
             decode_depth: decode_depth.clamp(1, 4),
+            entropy,
         }
     }
 
@@ -151,7 +183,7 @@ impl Dlp {
             return true;
         }
         for candidate in decoded.candidates {
-            for detection in secret_matches_direct(&candidate, &self.detectors) {
+            for detection in secret_matches_direct(&candidate, &self.detectors, self.entropy) {
                 if detection_matches_known(
                     &self.key,
                     &detection.detector,
@@ -173,6 +205,7 @@ impl Dlp {
                     &self.detectors,
                     self.decode_depth,
                     self.max_scan_bytes,
+                    self.entropy,
                     state.budget_exceeded,
                 );
                 self.record(found, s, redact, state);
@@ -193,6 +226,7 @@ impl Dlp {
                         &self.detectors,
                         self.decode_depth,
                         self.max_scan_bytes,
+                        self.entropy,
                         state.budget_exceeded,
                     );
                     let mut key_detections = 0;
@@ -298,7 +332,7 @@ fn normalized_secret_form(detector: &str, secret: &str) -> String {
         .chars()
         .filter(|character| !character.is_whitespace())
         .collect::<String>();
-    if detector == "db_url"
+    if matches!(detector, "db_url" | "iban")
         || (!normalized.is_empty() && normalized.bytes().all(|byte| byte.is_ascii_hexdigit()))
     {
         normalized.make_ascii_lowercase();
@@ -401,11 +435,12 @@ fn detect_all(
     enabled: &[String],
     decode_depth: usize,
     max_scan_bytes: usize,
+    entropy: EntropySettings,
     budget_exceeded: &mut bool,
 ) -> Vec<Detection> {
     let normalized = normalize(input);
     let unchanged = normalized == input;
-    let mut found = secret_matches_direct_with_spans(&normalized, enabled, unchanged);
+    let mut found = secret_matches_direct_with_spans(&normalized, enabled, unchanged, entropy);
     let mut seen = found
         .iter()
         .map(|detection| {
@@ -423,7 +458,7 @@ fn detect_all(
         if candidate == normalized {
             continue;
         }
-        for detection in secret_matches_direct(&candidate, enabled) {
+        for detection in secret_matches_direct(&candidate, enabled, entropy) {
             let key = (
                 detection.detector.clone(),
                 normalized_secret_form(&detection.detector, &detection.secret),
@@ -460,48 +495,391 @@ pub fn decoded_candidates(input: &str) -> Vec<String> {
     decoded_candidates_bounded(input, DEFAULT_DECODE_DEPTH, DEFAULT_MAX_SCAN_BYTES).0
 }
 
+fn enabled(enabled: &[String], name: &str) -> bool {
+    enabled.iter().any(|detector| detector == name)
+}
+
+fn is_opt_in_detector(name: &str) -> bool {
+    matches!(name, "email" | "credit_card" | "pesel" | "iban" | "entropy")
+}
+
+fn push_match(
+    found: &mut Vec<Detection>,
+    detector: &str,
+    secret: &str,
+    start: usize,
+    end: usize,
+    keep_spans: bool,
+) {
+    found.push(Detection {
+        detector: detector.to_owned(),
+        secret: secret.to_owned(),
+        span: keep_spans.then_some((start, end)),
+    });
+}
+
 fn secret_matches_direct_with_spans(
     input: &str,
-    enabled: &[String],
+    enabled_detectors: &[String],
     keep_spans: bool,
+    entropy: EntropySettings,
 ) -> Vec<Detection> {
     let mut found = Vec::new();
-    if !prefilter_matches(input) {
+    let credential_prefix = prefilter_matches(input);
+    let opt_in_enabled = enabled_detectors
+        .iter()
+        .any(|name| is_opt_in_detector(name));
+    if !credential_prefix && !opt_in_enabled {
         return found;
     }
-    for (name, pattern) in detector_patterns() {
-        if !enabled.iter().any(|detector| detector == name) {
-            continue;
-        }
-        for captures in pattern.captures_iter(input) {
-            let Some(matched) = captures.get(0) else {
-                continue;
-            };
-            if *name == "db_url"
-                && captures.get(1).is_some_and(|host| {
-                    matches!(
-                        host.as_str().to_ascii_lowercase().as_str(),
-                        "localhost" | "127.0.0.1" | "::1"
-                    )
-                })
-            {
-                // Localhost credentials are not egress-relevant; keep scanning
-                // the remaining matches so a production URL later in the same
-                // string is still caught.
+    if credential_prefix {
+        for (name, pattern) in detector_patterns() {
+            if !enabled(enabled_detectors, name) {
                 continue;
             }
-            found.push(Detection {
-                detector: name.to_string(),
-                secret: matched.as_str().to_owned(),
-                span: keep_spans.then_some((matched.start(), matched.end())),
-            });
+            for captures in pattern.captures_iter(input) {
+                let Some(matched) = captures.get(0) else {
+                    continue;
+                };
+                if *name == "db_url"
+                    && captures.get(1).is_some_and(|host| {
+                        matches!(
+                            host.as_str().to_ascii_lowercase().as_str(),
+                            "localhost" | "127.0.0.1" | "::1"
+                        )
+                    })
+                {
+                    // Localhost credentials are not egress-relevant; keep
+                    // scanning the remaining matches so a production URL later
+                    // in the same string is still caught.
+                    continue;
+                }
+                push_match(
+                    &mut found,
+                    name,
+                    matched.as_str(),
+                    matched.start(),
+                    matched.end(),
+                    keep_spans,
+                );
+            }
         }
+    }
+    if enabled(enabled_detectors, "email") {
+        find_emails(input, &mut found, keep_spans);
+    }
+    if enabled(enabled_detectors, "credit_card") {
+        find_credit_cards(input, &mut found, keep_spans);
+    }
+    if enabled(enabled_detectors, "pesel") {
+        find_pesels(input, &mut found, keep_spans);
+    }
+    if enabled(enabled_detectors, "iban") {
+        find_ibans(input, &mut found, keep_spans);
+    }
+    if enabled(enabled_detectors, "entropy") {
+        find_entropy_tokens(input, entropy, &mut found, keep_spans);
     }
     found
 }
 
-fn secret_matches_direct(input: &str, enabled: &[String]) -> Vec<Detection> {
-    secret_matches_direct_with_spans(input, enabled, false)
+fn secret_matches_direct(
+    input: &str,
+    enabled_detectors: &[String],
+    entropy: EntropySettings,
+) -> Vec<Detection> {
+    secret_matches_direct_with_spans(input, enabled_detectors, false, entropy)
+}
+
+fn find_emails(input: &str, found: &mut Vec<Detection>, keep_spans: bool) {
+    static EMAIL: OnceLock<Regex> = OnceLock::new();
+    let pattern = EMAIL.get_or_init(|| {
+        Regex::new(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,63}\b")
+            .expect("static email regex")
+    });
+    for matched in pattern.find_iter(input) {
+        push_match(
+            found,
+            "email",
+            matched.as_str(),
+            matched.start(),
+            matched.end(),
+            keep_spans,
+        );
+    }
+}
+
+fn luhn_valid(digits: &str) -> bool {
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    let mut sum = 0u32;
+    let mut double = false;
+    for byte in digits.bytes().rev() {
+        let mut value = u32::from(byte - b'0');
+        if double {
+            value *= 2;
+            if value > 9 {
+                value -= 9;
+            }
+        }
+        sum += value;
+        double = !double;
+    }
+    sum.is_multiple_of(10)
+}
+
+fn find_credit_cards(input: &str, found: &mut Vec<Detection>, keep_spans: bool) {
+    static CARD: OnceLock<Regex> = OnceLock::new();
+    let pattern = CARD.get_or_init(|| {
+        Regex::new(r"\b[0-9](?:[ -]?[0-9]){12,18}\b").expect("static credit-card regex")
+    });
+    for matched in pattern.find_iter(input) {
+        let digits = matched
+            .as_str()
+            .chars()
+            .filter(|character| character.is_ascii_digit())
+            .collect::<String>();
+        if (13..=19).contains(&digits.len()) && luhn_valid(&digits) {
+            push_match(
+                found,
+                "credit_card",
+                matched.as_str(),
+                matched.start(),
+                matched.end(),
+                keep_spans,
+            );
+        }
+    }
+}
+
+fn pesel_checksum_valid(digits: &[u8; 11]) -> bool {
+    const WEIGHTS: [u32; 11] = [1, 3, 7, 9, 1, 3, 7, 9, 1, 3, 1];
+    let sum = digits
+        .iter()
+        .zip(WEIGHTS)
+        .map(|(digit, weight)| u32::from(digit - b'0') * weight)
+        .sum::<u32>();
+    sum.is_multiple_of(10)
+}
+
+fn pesel_date_valid(digits: &[u8; 11]) -> bool {
+    fn number(pair: &[u8]) -> u32 {
+        u32::from(pair[0] - b'0') * 10 + u32::from(pair[1] - b'0')
+    }
+    let yy = number(&digits[0..2]);
+    let encoded_month = number(&digits[2..4]);
+    let day = number(&digits[4..6]);
+    let (century, month) = match encoded_month {
+        1..=12 => (1900, encoded_month),
+        21..=32 => (2000, encoded_month - 20),
+        41..=52 => (2100, encoded_month - 40),
+        61..=72 => (2200, encoded_month - 60),
+        81..=92 => (1800, encoded_month - 80),
+        _ => return false,
+    };
+    let year = century + yy;
+    if !(1..=12).contains(&month) || day == 0 {
+        return false;
+    }
+    let leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    day <= days
+}
+
+fn find_pesels(input: &str, found: &mut Vec<Detection>, keep_spans: bool) {
+    static PESEL: OnceLock<Regex> = OnceLock::new();
+    let pattern = PESEL.get_or_init(|| Regex::new(r"\b[0-9]{11}\b").expect("static PESEL regex"));
+    for matched in pattern.find_iter(input) {
+        let bytes = matched.as_str().as_bytes();
+        if bytes.len() != 11 {
+            continue;
+        }
+        let digits: [u8; 11] = bytes.try_into().expect("11-byte PESEL");
+        if pesel_checksum_valid(&digits) && pesel_date_valid(&digits) {
+            push_match(
+                found,
+                "pesel",
+                matched.as_str(),
+                matched.start(),
+                matched.end(),
+                keep_spans,
+            );
+        }
+    }
+}
+
+fn iban_country_length(country: &str) -> Option<usize> {
+    const LENGTHS: &[(&str, usize)] = &[
+        ("AD", 24),
+        ("AT", 20),
+        ("BE", 16),
+        ("BG", 22),
+        ("CH", 21),
+        ("CY", 28),
+        ("CZ", 24),
+        ("DE", 22),
+        ("DK", 18),
+        ("EE", 20),
+        ("ES", 24),
+        ("FI", 18),
+        ("FR", 27),
+        ("GB", 22),
+        ("GR", 27),
+        ("HR", 21),
+        ("HU", 28),
+        ("IE", 22),
+        ("IS", 26),
+        ("IT", 27),
+        ("LI", 21),
+        ("LT", 20),
+        ("LU", 20),
+        ("LV", 21),
+        ("MC", 27),
+        ("MT", 31),
+        ("NL", 18),
+        ("NO", 15),
+        ("PL", 28),
+        ("PT", 25),
+        ("RO", 24),
+        ("SE", 24),
+        ("SI", 19),
+        ("SK", 24),
+    ];
+    LENGTHS
+        .iter()
+        .find(|(code, _)| *code == country)
+        .map(|(_, length)| *length)
+}
+
+fn iban_mod97_valid(iban: &str) -> bool {
+    let mut remainder = 0u32;
+    for character in iban.chars() {
+        if character.is_ascii_digit() {
+            remainder = (remainder * 10 + character.to_digit(10).unwrap_or(0)) % 97;
+        } else if character.is_ascii_uppercase() {
+            let value = character as u32 - 'A' as u32 + 10;
+            remainder = (remainder * 100 + value) % 97;
+        } else {
+            return false;
+        }
+    }
+    remainder == 1
+}
+
+fn find_ibans(input: &str, found: &mut Vec<Detection>, keep_spans: bool) {
+    static IBAN: OnceLock<Regex> = OnceLock::new();
+    let pattern = IBAN.get_or_init(|| {
+        Regex::new(r"(?i)\b[A-Z]{2}[0-9]{2}(?: ?[A-Z0-9]){11,30}\b").expect("static IBAN regex")
+    });
+    for matched in pattern.find_iter(input) {
+        let compact = matched
+            .as_str()
+            .chars()
+            .filter(|character| !character.is_whitespace())
+            .collect::<String>()
+            .to_ascii_uppercase();
+        if compact.len() < 15 {
+            continue;
+        }
+        let country = &compact[..2];
+        if iban_country_length(country) != Some(compact.len()) {
+            continue;
+        }
+        let rearranged = format!("{}{}", &compact[4..], &compact[..4]);
+        if iban_mod97_valid(&rearranged) {
+            push_match(
+                found,
+                "iban",
+                matched.as_str(),
+                matched.start(),
+                matched.end(),
+                keep_spans,
+            );
+        }
+    }
+}
+
+fn shannon_entropy_bits(token: &str) -> f64 {
+    let chars = token.chars().collect::<Vec<_>>();
+    if chars.is_empty() {
+        return 0.0;
+    }
+    let mut counts = HashMap::<char, usize>::new();
+    for character in chars.iter() {
+        *counts.entry(*character).or_insert(0) += 1;
+    }
+    let length = chars.len() as f64;
+    counts
+        .values()
+        .map(|count| {
+            let probability = *count as f64 / length;
+            -probability * probability.log2()
+        })
+        .sum()
+}
+
+fn looks_like_uuid(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (index, byte) in bytes.iter().enumerate() {
+        match index {
+            8 | 13 | 18 | 23 => {
+                if *byte != b'-' {
+                    return false;
+                }
+            }
+            _ => {
+                if !byte.is_ascii_hexdigit() {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn find_entropy_tokens(
+    input: &str,
+    settings: EntropySettings,
+    found: &mut Vec<Detection>,
+    keep_spans: bool,
+) {
+    static TOKENS: OnceLock<Regex> = OnceLock::new();
+    let pattern = TOKENS.get_or_init(|| Regex::new(r"\S+").expect("static entropy token regex"));
+    let min_len = settings.min_len.max(32);
+    let threshold = if settings.threshold_bits.is_finite() && settings.threshold_bits > 0.0 {
+        settings.threshold_bits
+    } else {
+        EntropySettings::default().threshold_bits
+    };
+    for matched in pattern.find_iter(input) {
+        let token = matched.as_str();
+        if token.chars().count() < min_len {
+            continue;
+        }
+        if token.bytes().all(|byte| byte.is_ascii_hexdigit()) || looks_like_uuid(token) {
+            continue;
+        }
+        if shannon_entropy_bits(token) >= threshold {
+            push_match(
+                found,
+                "entropy",
+                token,
+                matched.start(),
+                matched.end(),
+                keep_spans,
+            );
+        }
+    }
 }
 
 const DETECTOR_PREFIXES: &[&str] = &[
@@ -875,6 +1253,234 @@ mod tests {
             assert_eq!(scan.redactions, 0, "{label}: unexpected redaction");
             assert!(!scan.oversized, "{label}: budget false positive");
             assert_eq!(scan.value["text"], text);
+        }
+    }
+
+    fn opt_in_detectors() -> Vec<String> {
+        ["email", "credit_card", "pesel", "iban", "entropy"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn pesel_with_checksum(prefix: &str) -> String {
+        assert_eq!(prefix.len(), 10);
+        let weights = [1u32, 3, 7, 9, 1, 3, 7, 9, 1, 3];
+        let sum = prefix
+            .bytes()
+            .zip(weights)
+            .map(|(byte, weight)| u32::from(byte - b'0') * weight)
+            .sum::<u32>();
+        let check = (10 - sum % 10) % 10;
+        format!("{prefix}{check}")
+    }
+
+    #[test]
+    fn opt_in_detectors_are_disabled_by_default_and_explicitly_enabled() {
+        let sample = serde_json::json!({
+            "email":"alice@example.com",
+            "card":"4111 1111 1111 1111",
+            "pesel":"44051401359",
+            "iban":"GB82WEST12345698765432",
+            "token":"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        });
+        let default = Dlp::new(1 << 20, all_detectors());
+        let scan = default.scan(&sample, true);
+        assert_eq!(scan.detections, 0, "{scan:?}");
+        assert_eq!(scan.redactions, 0, "{scan:?}");
+
+        let explicit = Dlp::new(1 << 20, opt_in_detectors());
+        let scan = explicit.scan(&sample, true);
+        for detector in ["email", "credit_card", "pesel", "iban", "entropy"] {
+            assert!(
+                scan.detectors.iter().any(|name| name == detector),
+                "detector {detector} did not fire: {scan:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn luhn_credit_card_validator_vectors() {
+        let d = Dlp::new(1 << 20, vec!["credit_card".into()]);
+        for valid in [
+            "4111111111111111",
+            "4242424242424242",
+            "5555555555554444",
+            "378282246310005",
+            "6011111111111117",
+            "4111 1111 1111 1111",
+            "4111-1111-1111-1111",
+            "4222222222222",
+        ] {
+            let scan = d.scan(&serde_json::json!({"card": valid}), true);
+            assert_eq!(scan.detections, 1, "missed valid card {valid}: {scan:?}");
+            let redacted = scan.value["card"].as_str().unwrap();
+            assert!(
+                redacted.starts_with("[REDACTED:credit_card:"),
+                "{valid}: {redacted}"
+            );
+        }
+        for invalid in [
+            "4111111111111112",
+            "4242424242424241",
+            "1234567890123",
+            "12345678901234567890",
+        ] {
+            let scan = d.scan(&serde_json::json!({"card": invalid}), true);
+            assert_eq!(scan.detections, 0, "accepted invalid card {invalid}");
+        }
+    }
+
+    #[test]
+    fn pesel_validator_checks_checksum_and_date() {
+        let d = Dlp::new(1 << 20, vec!["pesel".into()]);
+        assert_eq!(pesel_with_checksum("4405140135"), "44051401359");
+        let valid_2000s = pesel_with_checksum("0221010000");
+        for valid in ["44051401359".to_owned(), valid_2000s] {
+            let scan = d.scan(&serde_json::json!({"pesel": valid}), true);
+            assert_eq!(scan.detections, 1, "missed valid PESEL {valid}: {scan:?}");
+            let redacted = scan.value["pesel"].as_str().unwrap();
+            assert!(redacted.starts_with("[REDACTED:pesel:"), "{redacted}");
+        }
+        let invalid_checksum = "44051401358";
+        let invalid_date = pesel_with_checksum("4413010000");
+        let invalid_month_93 = pesel_with_checksum("4493010000");
+        for invalid in [invalid_checksum, &invalid_date, &invalid_month_93] {
+            let scan = d.scan(&serde_json::json!({"pesel": invalid}), true);
+            assert_eq!(
+                scan.detections, 0,
+                "accepted invalid PESEL {invalid}: {scan:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn iban_validator_uses_country_lengths_and_mod97() {
+        let d = Dlp::new(1 << 20, vec!["iban".into()]);
+        for valid in [
+            "GB82WEST12345698765432",
+            "DE89370400440532013000",
+            "FR1420041010050500013M02606",
+            "NL91ABNA0417164300",
+            "GB82 WEST 1234 5698 7654 32",
+        ] {
+            let scan = d.scan(&serde_json::json!({"iban": valid}), true);
+            assert_eq!(scan.detections, 1, "missed valid IBAN {valid}: {scan:?}");
+            let redacted = scan.value["iban"].as_str().unwrap();
+            assert!(redacted.starts_with("[REDACTED:iban:"), "{redacted}");
+        }
+        for invalid in [
+            "GB83WEST12345698765432",
+            "DE8937040044053201300",
+            "GB82WEST1234569876543",
+            "ZZ82WEST12345698765432",
+        ] {
+            let scan = d.scan(&serde_json::json!({"iban": invalid}), true);
+            assert_eq!(
+                scan.detections, 0,
+                "accepted invalid IBAN {invalid}: {scan:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn email_detector_redacts_only_the_address_and_preserves_placeholder_format() {
+        let d1 = Dlp::new(1 << 20, vec!["email".into()]);
+        let d2 = Dlp::new(1 << 20, vec!["email".into()]);
+        let original = "contact alice@example.com now";
+        let scan = d1.scan(&serde_json::json!({"text": original}), true);
+        assert_eq!(scan.detections, 1, "{scan:?}");
+        let redacted = scan.value["text"].as_str().unwrap();
+        assert!(
+            redacted.starts_with("contact [REDACTED:email:"),
+            "{redacted}"
+        );
+        assert!(redacted.ends_with(" now"), "{redacted}");
+        assert!(!redacted.contains("alice@example.com"));
+        let placeholder = redacted
+            .strip_prefix("contact ")
+            .unwrap()
+            .strip_suffix(" now")
+            .unwrap();
+        assert_eq!(placeholder.len(), "[REDACTED:email:12345678]".len());
+        assert!(placeholder.starts_with("[REDACTED:email:"));
+        assert!(placeholder.ends_with(']'));
+        let hash = &placeholder["[REDACTED:email:".len()..placeholder.len() - 1];
+        assert_eq!(hash.len(), 8);
+        assert!(hash.bytes().all(|byte| byte.is_ascii_hexdigit()));
+
+        // Same Dlp key => stable placeholder; different process key differs.
+        let again = d1.scan(&serde_json::json!({"text": original}), true);
+        assert_eq!(again.value["text"], scan.value["text"]);
+        let other = d2.scan(&serde_json::json!({"text": original}), true);
+        assert_ne!(other.value["text"], scan.value["text"]);
+    }
+
+    #[test]
+    fn entropy_detector_thresholds_and_exclusions() {
+        let high = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let settings = EntropySettings::default();
+        let d = Dlp::with_settings(1 << 20, vec!["entropy".into()], 3, settings);
+        let scan = d.scan(
+            &serde_json::json!({"text": format!("keep {high} end")}),
+            true,
+        );
+        assert_eq!(scan.detections, 1, "{scan:?}");
+        let redacted = scan.value["text"].as_str().unwrap();
+        assert!(
+            redacted.starts_with("keep [REDACTED:entropy:"),
+            "{redacted}"
+        );
+        assert!(redacted.ends_with(" end"), "{redacted}");
+        assert!(!redacted.contains(high));
+
+        // Low entropy, too short, pure hex and UUID tokens are not entropy hits.
+        let low = "a".repeat(64);
+        let short = "aB3dE6gH9jK2mN5p";
+        let hex = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+        for token in [low.as_str(), short, hex, uuid] {
+            let scan = d.scan(&serde_json::json!({"text": token}), true);
+            assert_eq!(
+                scan.detections, 0,
+                "false entropy hit for {token}: {scan:?}"
+            );
+        }
+
+        // Custom threshold/min_len settings are honoured.
+        let strict = Dlp::with_settings(
+            1 << 20,
+            vec!["entropy".into()],
+            3,
+            EntropySettings {
+                min_len: 40,
+                threshold_bits: 7.0,
+            },
+        );
+        let scan = strict.scan(&serde_json::json!({"text": high}), true);
+        assert_eq!(scan.detections, 0, "{scan:?}");
+    }
+
+    #[test]
+    fn opt_in_corpus_has_no_credit_card_or_pesel_false_positives() {
+        let d = Dlp::new(1 << 20, opt_in_detectors());
+        let corpus = [
+            "+48 123 456 789",
+            "+1 (555) 123-4567",
+            "555-123-4567",
+            "12345678901",
+            "1700000000",
+            "2026-12-15T12:34:56Z",
+            "1699999999999",
+            "ORD-2026-00012345",
+            "1234567890123456",
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "356a192b7913b04c54574d18c28d46e6395428ab",
+            "550e8400-e29b-41d4-a716-446655440000",
+        ];
+        for text in corpus {
+            let scan = d.scan(&serde_json::json!({"text": text}), true);
+            assert_eq!(scan.detections, 0, "false positive for {text}: {scan:?}");
         }
     }
 }

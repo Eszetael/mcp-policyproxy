@@ -340,6 +340,27 @@ DLP limit denial). Oversized payloads are rejected and taint the session.
 Outbound mode `block` denies the call; `redact` replaces matches. Inbound mode
 `taint_only` marks the session without altering file-edit payloads.
 
+Opt-in detectors (not in the default list; enable them explicitly in
+`dlp.detectors`): `email`, `credit_card` (13–19 digits with optional spaces or
+hyphens, Luhn-validated), `pesel` (11 digits, checksum and valid date),
+`iban` (mod-97 with per-country lengths) and `entropy` (Shannon entropy
+threshold, whitespace-free tokens of at least `min_len` characters, excluding
+pure hex and UUIDs). They use the same placeholder format
+`[REDACTED:<detector>:<hmac8>]` and HMAC fingerprints. Configure entropy with:
+
+```yaml
+dlp:
+  detectors: [aws, github, email, credit_card, pesel, iban, entropy]
+  entropy:
+    min_len: 32          # must be >= 32
+    threshold_bits: 4.5  # (0, 8]
+```
+
+Warnings: `entropy` is noisy on code and minified payloads — use it with
+outbound-only scanning. `email` with `inbound_mode: redact` rewrites file
+contents and can break file edits — prefer `inbound_mode: taint_only` when
+enabling `email` (or any PII detector) for responses.
+
 ### Self-protect
 
 Calls are checked only for arguments that are paths: a path-like key (`path`,

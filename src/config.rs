@@ -84,6 +84,26 @@ pub struct DlpConfig {
     /// Multi-layer decoding depth for DLP candidates (1..=4; 1 preserves
     /// v0.1 single-layer behaviour, default 3).
     pub decode_depth: u8,
+    /// Settings for the opt-in `entropy` detector.
+    pub entropy: EntropyConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EntropyConfig {
+    /// Minimum token length for entropy detection (must be >= 32).
+    pub min_len: usize,
+    /// Minimum Shannon entropy in bits per character (0 < threshold <= 8).
+    pub threshold_bits: f64,
+}
+
+impl Default for EntropyConfig {
+    fn default() -> Self {
+        Self {
+            min_len: 32,
+            threshold_bits: 4.5,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -219,6 +239,7 @@ impl Default for DlpConfig {
             .map(str::to_owned)
             .collect(),
             decode_depth: 3,
+            entropy: EntropyConfig::default(),
         }
     }
 }
@@ -305,6 +326,11 @@ impl Config {
             "stripe",
             "private_key",
             "db_url",
+            "email",
+            "credit_card",
+            "pesel",
+            "iban",
+            "entropy",
         ];
         if self
             .dlp
@@ -319,6 +345,15 @@ impl Config {
         }
         if !(1..=4).contains(&self.dlp.decode_depth) {
             return Err("dlp.decode_depth must be between 1 and 4".into());
+        }
+        if self.dlp.entropy.min_len < 32 {
+            return Err("dlp.entropy.min_len must be at least 32".into());
+        }
+        if !self.dlp.entropy.threshold_bits.is_finite()
+            || self.dlp.entropy.threshold_bits <= 0.0
+            || self.dlp.entropy.threshold_bits > 8.0
+        {
+            return Err("dlp.entropy.threshold_bits must be in (0, 8]".into());
         }
         if self.defaults.elicitation_timeout_ms == 0 {
             return Err("elicitation_timeout_ms must be positive".into());
@@ -437,6 +472,38 @@ servers:
         let default: Config = serde_saphyr::from_str("version: 1\n").unwrap();
         assert_eq!(default.dlp.decode_depth, 3);
         assert!(default.validate().is_ok());
+    }
+
+    #[test]
+    fn opt_in_detector_names_and_entropy_settings_are_validated() {
+        let parse = |extra: &str| -> Config {
+            serde_saphyr::from_str(&format!("version: 1\ndlp:\n{extra}")).unwrap()
+        };
+        for detector in ["email", "credit_card", "pesel", "iban", "entropy"] {
+            let config = parse(&format!("  detectors: [\"{detector}\"]\n"));
+            assert!(config.validate().is_ok(), "detector {detector} rejected");
+            assert_eq!(config.dlp.detectors, vec![detector.to_string()]);
+        }
+        let default = Config::default();
+        for detector in ["email", "credit_card", "pesel", "iban", "entropy"] {
+            assert!(
+                !default.dlp.detectors.iter().any(|name| name == detector),
+                "{detector} must be opt-in"
+            );
+        }
+        assert_eq!(default.dlp.entropy.min_len, 32);
+        assert_eq!(default.dlp.entropy.threshold_bits, 4.5);
+
+        let entropy = |min_len: usize, threshold: &str| {
+            parse(&format!(
+                "  detectors: [entropy]\n  entropy:\n    min_len: {min_len}\n    threshold_bits: {threshold}\n"
+            ))
+        };
+        assert!(entropy(32, "4.5").validate().is_ok());
+        assert!(entropy(31, "4.5").validate().is_err());
+        assert!(entropy(32, "0").validate().is_err());
+        assert!(entropy(32, "8.1").validate().is_err());
+        assert!(parse("  detectors: [not_a_detector]\n").validate().is_err());
     }
 
     #[test]

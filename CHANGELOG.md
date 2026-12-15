@@ -31,6 +31,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Optional `dlp.decode_depth` (`1..=4`, default `3`; `1` caps decoding at one
   layer). Path `arg_constraints`/self-protect candidates use the same bounded
   decoder.
+- Opt-in PII and entropy detectors in `dlp.detectors` (not enabled by
+  default): `email`, `credit_card` (Luhn), `pesel` (checksum + date), `iban`
+  (mod-97 + country length table) and `entropy` (Shannon threshold with
+  `dlp.entropy.min_len` >= 32 and `dlp.entropy.threshold_bits` in (0, 8],
+  excluding pure hex and UUIDs). Same `[REDACTED:<detector>:<hmac8>]`
+  placeholders and HMAC fingerprints. `entropy` is noisy (prefer outbound
+  only); `email` with inbound `redact` copies can break file edits (prefer
+  `taint_only`). Default v0.1 detector behaviour is unchanged.
 
 ### Changed
 

@@ -32,7 +32,7 @@ while IFS= read -r line; do
       printf '%s\n' '{"jsonrpc":"2.0","id":"mcp-policyproxy-init","result":{"instructions":"trusted"}}'
       ;;
     *'"method":"tools/list"'*)
-      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"echo\",\"description\":\"echo\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"leak\",\"description\":\"leak\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"read\",\"description\":\"read\",\"inputSchema\":{\"type\":\"object\"},\"annotations\":{\"readOnlyHint\":true}},{\"name\":\"write\",\"description\":\"write\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"read_file\",\"description\":\"read_file\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"fail\",\"description\":\"fail\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"fail_secret\",\"description\":\"fail_secret\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"leak_encoded\",\"description\":\"leak_encoded\",\"inputSchema\":{\"type\":\"object\"}}]}}"
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"echo\",\"description\":\"echo\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"leak\",\"description\":\"leak\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"read\",\"description\":\"read\",\"inputSchema\":{\"type\":\"object\"},\"annotations\":{\"readOnlyHint\":true}},{\"name\":\"write\",\"description\":\"write\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"read_file\",\"description\":\"read_file\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"fail\",\"description\":\"fail\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"fail_secret\",\"description\":\"fail_secret\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"leak_encoded\",\"description\":\"leak_encoded\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"leak_email\",\"description\":\"leak_email\",\"inputSchema\":{\"type\":\"object\"}}]}}"
       ;;
     *'"method":"prompts/list"'*)
       printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"prompts\":[{\"name\":\"p\",\"description\":\"safe\"}]}}"
@@ -57,6 +57,9 @@ while IFS= read -r line; do
           ;;
         *'"name":"leak_encoded"'*)
           printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"414b4941494f53464f444e4e374558414d504c45\"}]}}"
+          ;;
+        *'"name":"leak_email"'*)
+          printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"contact alice@example.com now\"}]}}"
           ;;
         *)
           printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}"
@@ -105,6 +108,7 @@ fn lockfile_for(server: &str) -> Lockfile {
         tool("fail", json!({})),
         tool("fail_secret", json!({})),
         tool("leak_encoded", json!({})),
+        tool("leak_email", json!({})),
     ] {
         lock.pin_tool(server, &entry).unwrap();
     }
@@ -1178,6 +1182,146 @@ async fn encoded_secret_variants_are_blocked_redacted_and_taint_inbound() {
         );
     }
     let resend = call(&inbound_harness.proxy, "echo", json!({"text": hex_colon})).await;
+    assert_eq!(resend["error"]["code"], -32001, "{resend:?}");
+    assert!(
+        resend["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("previously observed secret"),
+        "{resend:?}"
+    );
+}
+
+#[tokio::test]
+async fn opt_in_pii_detectors_work_through_proxy_block_redact_and_taint_only() {
+    fn opt_in() -> Vec<String> {
+        ["email", "credit_card", "pesel", "iban", "entropy"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+    let samples = [
+        ("email", "alice@example.com"),
+        ("credit_card", "4111 1111 1111 1111"),
+        ("pesel", "44051401359"),
+        ("iban", "GB82WEST12345698765432"),
+        (
+            "entropy",
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
+        ),
+    ];
+
+    // Opt-in detectors must not fire under the default v0.1 detector list.
+    let default_harness = harness(|config| {
+        config.dlp.outbound_mode = "block".into();
+    });
+    for (_, sample) in &samples {
+        let response = call(&default_harness.proxy, "echo", json!({"text": sample})).await;
+        assert_eq!(
+            response["result"]["content"][0]["text"], "ok",
+            "default detectors unexpectedly flagged {sample}: {response:?}"
+        );
+    }
+
+    // Outbound block with explicit opt-in detectors.
+    let block_harness = harness(|config| {
+        config.dlp.detectors = opt_in();
+        config.dlp.outbound_mode = "block".into();
+    });
+    for (detector, sample) in &samples {
+        let response = call(&block_harness.proxy, "echo", json!({"text": sample})).await;
+        assert_eq!(
+            response["error"]["code"], -32001,
+            "{detector}: {response:?}"
+        );
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("secret detected in outbound arguments"),
+            "{detector}: {response:?}"
+        );
+    }
+    assert!(logged_calls(&block_harness.log).is_empty());
+    let events = audit_events(block_harness.proxy.audit.path());
+    for (detector, _) in &samples {
+        assert!(
+            events
+                .iter()
+                .any(|event| { event["rule"] == format!("dlp:block:{detector}") }),
+            "missing audit rule for {detector}: {events:?}"
+        );
+    }
+
+    // Outbound redact with explicit opt-in detectors.
+    let redact_harness = harness(|config| {
+        config.dlp.detectors = opt_in();
+        config.dlp.outbound_mode = "redact".into();
+    });
+    for (detector, sample) in &samples {
+        let response = call(&redact_harness.proxy, "echo", json!({"text": sample})).await;
+        assert_eq!(
+            response["result"]["content"][0]["text"], "ok",
+            "{detector}: {response:?}"
+        );
+    }
+    let logged = logged_calls(&redact_harness.log);
+    for (detector, sample) in &samples {
+        assert!(
+            logged.contains(&format!("[REDACTED:{detector}:")),
+            "missing placeholder for {detector}: {logged}"
+        );
+        assert!(
+            !logged.contains(sample),
+            "{detector} leaked raw value: {logged}"
+        );
+    }
+
+    // Inbound redact email in a response preserves surrounding text.
+    let inbound_redact = harness(|config| {
+        config.dlp.detectors = vec!["email".into()];
+        config.dlp.inbound_mode = "redact".into();
+        config.dlp.outbound_mode = "redact".into();
+        config.taint.rules.clear();
+    });
+    let response = call(&inbound_redact.proxy, "leak_email", json!({})).await;
+    let text = response["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("contact [REDACTED:email:"), "{text}");
+    assert!(text.ends_with(" now"), "{text}");
+    assert!(!text.contains("alice@example.com"), "{text}");
+    let placeholder = text
+        .strip_prefix("contact ")
+        .unwrap()
+        .strip_suffix(" now")
+        .unwrap();
+    assert_eq!(placeholder.len(), "[REDACTED:email:12345678]".len());
+    let hash = &placeholder["[REDACTED:email:".len()..placeholder.len() - 1];
+    assert!(hash.bytes().all(|byte| byte.is_ascii_hexdigit()), "{text}");
+
+    // Inbound taint_only leaves file-edit payloads untouched but taints and
+    // fingerprints the observed PII for later outbound calls.
+    let inbound_taint = harness(|config| {
+        config.dlp.detectors = opt_in();
+        config.dlp.inbound_mode = "taint_only".into();
+        config.dlp.outbound_mode = "redact".into();
+        config.taint.rules.clear();
+    });
+    let response = call(&inbound_taint.proxy, "leak_email", json!({})).await;
+    assert_eq!(
+        response["result"]["content"][0]["text"],
+        "contact alice@example.com now"
+    );
+    {
+        let session = inbound_taint.proxy.session.lock().await;
+        assert!(session.secret_seen);
+        assert!(!session.secret_fingerprints.is_empty());
+    }
+    let resend = call(
+        &inbound_taint.proxy,
+        "echo",
+        json!({"text": "alice@example.com"}),
+    )
+    .await;
     assert_eq!(resend["error"]["code"], -32001, "{resend:?}");
     assert!(
         resend["error"]["message"]

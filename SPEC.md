@@ -111,7 +111,7 @@
 - **Pipeline:** `memchr` / `aho-corasick` prefix pre-filter → targeted linear `regex` confirmation (ReDoS-immune).
 - **v0.1 Default Detectors (High-Confidence Only — Zero Code False Positives):**
   - `aws` (`AKIA`/`ASIA` + 16 alnum), `github` (`ghp_`/`gho_`/`github_pat_`), `slack_xox` (`xox[bpr]-`), `anthropic` (`sk-ant-`), `openai_proj` (`sk-proj-`), `stripe` (`sk_live_`/`rk_live_`), `private_key` (PEM block body), `db_url` (non-localhost URI with embedded password).
-  - *(Excluded from defaults in v0.1: generic `sk-`, `email`, `credit_card`, `pesel`, loose entropy — deferred to opt-in / v0.2.)*
+  - **Opt-in PII/entropy detectors (v0.2, disabled by default; enable explicitly in `dlp.detectors`):** `email`, `credit_card` (13–19 digits with optional spaces/hyphens, Luhn check), `pesel` (11 digits, checksum + valid date), `iban` (mod-97 + per-country length table), `entropy` (Shannon ≥ `dlp.entropy.threshold_bits` default 4.5, whitespace-free tokens ≥ `min_len` default 32, pure hex and UUIDs excluded). Same `[REDACTED:<detector>:<hmac8>]` placeholder and HMAC fingerprints; `entropy` is noisy (prefer outbound-only) and `email` with inbound `redact` can corrupt file edits (prefer `taint_only`).
 - **Keyed HMAC Redaction:** Replaces matches with `[REDACTED:<detector>:<hmac8>]` using a random per-session HMAC-SHA256 key (prevents offline brute-force oracle).
 - **Inbound vs Outbound:**
   - Inbound (tool responses): configurable `taint_only` (safe for file edits — never corrupts source files) or `redact` (high-confidence secrets only).
