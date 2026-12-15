@@ -327,9 +327,15 @@ DLP uses per-process HMAC fingerprints and high-confidence credential patterns
 only: AWS, GitHub, Slack, Anthropic, OpenAI project, Stripe, private keys and
 credential-bearing database URLs. Every match in a value (and in JSON object
 keys) is detected and redacted, prefix pre-filtering is case-insensitive, and
-previously observed secrets are also caught after URL/base64 decoding of JSON
-string fields. Oversized payloads are rejected and taint the session. Outbound
-mode `block` denies the call; `redact` replaces matches. Inbound mode
+previously observed secrets are also caught after multi-layer decoding.
+Candidates include percent, base64 (standard/URL-safe, whole values, tokens
+and 64/76-column line-wrapped blocks), hex (lower/upper and `:`/space-separated
+pairs) and split-line/`" + "` concatenation windows. Decoding is a bounded BFS
+(`dlp.decode_depth`, default `3`, range `1..=4`; `1` caps at one layer) with a
+hard budget (`max_candidates` 64, `4 × input` decoded bytes and
+`max_scan_bytes`); exceeding the budget fails closed (taint `secret_seen` /
+DLP limit denial). Oversized payloads are rejected and taint the session.
+Outbound mode `block` denies the call; `redact` replaces matches. Inbound mode
 `taint_only` marks the session without altering file-edit payloads.
 
 ### Self-protect
@@ -490,9 +496,6 @@ high-confidence credentials. Known limitations:
 
 Deferred hardening (P2, tracked for a later release):
 
-- DLP does not detect every encoded variant: lowercase/uppercase hex, secrets
-  split across lines, and base64 wrapped at 76 columns can be missed. A
-  previously observed secret can still be resent in a transformed form.
 - Requests are handled serially per proxy process; a slow upstream call delays
   unrelated requests.
 - `arg_constraints` apply per exact tool name; every other tool that can reach

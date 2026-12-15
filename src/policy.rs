@@ -4,7 +4,6 @@ use crate::{
 };
 use globset::{GlobBuilder, GlobMatcher};
 use serde_json::Value;
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use unicode_normalization::UnicodeNormalization;
@@ -1659,38 +1658,22 @@ pub fn resource_path_allowed(server: &ServerConfig, path: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Candidate strings evaluated by policy checks: the raw value, its NFKC
-/// normalized form with zero-width controls removed, a percent-decoded
-/// variant and one base64-decoded variant (payloads >= 20 chars).
+/// Candidate strings evaluated by policy checks: the raw value plus the
+/// bounded multi-layer decoding pipeline (NFKC/zero-width normalization,
+/// percent, base64 incl. line-wrapped, hex, split-line windows).
 pub fn decoded_candidates(value: &str) -> Vec<String> {
     use std::collections::HashSet;
 
     let mut candidates = Vec::new();
     let mut seen = HashSet::<String>::new();
-    let mut push = |candidate: String, candidates: &mut Vec<String>| {
+    let mut push = |candidate: String| {
         if seen.insert(candidate.clone()) {
             candidates.push(candidate);
         }
     };
-    push(value.to_owned(), &mut candidates);
-    push(crate::dlp::normalize(value), &mut candidates);
-    let decoded = urlencoding::decode(value).unwrap_or(Cow::Borrowed(value));
-    push(crate::dlp::normalize(&decoded), &mut candidates);
-    if value.len() >= 20 {
-        use base64::Engine;
-        for engine in [
-            &base64::engine::general_purpose::STANDARD,
-            &base64::engine::general_purpose::STANDARD_NO_PAD,
-            &base64::engine::general_purpose::URL_SAFE,
-            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-        ] {
-            if let Ok(bytes) = engine.decode(value)
-                && let Ok(text) = String::from_utf8(bytes)
-            {
-                push(crate::dlp::normalize(&text), &mut candidates);
-                break;
-            }
-        }
+    push(value.to_owned());
+    for candidate in crate::dlp::decoded_candidates(value) {
+        push(candidate);
     }
     candidates
 }

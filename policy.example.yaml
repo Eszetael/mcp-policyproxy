@@ -29,6 +29,7 @@ dlp:
   inbound_mode: taint_only # taint_only (safe for file edits) | redact
   outbound_mode: redact    # redact | block
   max_scan_bytes: 2097152  # 2 MiB; larger payloads auto-taint secret_seen
+  decode_depth: 3          # 1..=4; 1 restores v0.1 single-layer decoding
   detectors:
     - aws
     - github

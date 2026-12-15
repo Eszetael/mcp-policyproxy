@@ -115,8 +115,8 @@
 - **Keyed HMAC Redaction:** Replaces matches with `[REDACTED:<detector>:<hmac8>]` using a random per-session HMAC-SHA256 key (prevents offline brute-force oracle).
 - **Inbound vs Outbound:**
   - Inbound (tool responses): configurable `taint_only` (safe for file edits — never corrupts source files) or `redact` (high-confidence secrets only).
-  - Outbound (tool arguments): scans decoded JSON strings & keys with NFKC normalization + zero-width stripping + 1-layer URL/base64 decode for candidates ≥20 chars + **per-value HMAC fingerprints** of secrets previously seen in responses.
-- **Latency & Size Budget:** Explicit `max_scan_bytes` (default `2 MiB`). Payloads exceeding `max_scan_bytes` automatically taint `secret_seen` without unbounded scanning.
+  - Outbound (tool arguments): scans decoded JSON strings & keys with NFKC normalization + zero-width stripping + bounded multi-layer decode (`dlp.decode_depth`, default 3, range 1..=4; percent, base64 incl. 64/76-column line wrapping and URL-safe, hex lower/upper and `:`/space pairs, split-line/`" + "` windows) with hard budgets (64 candidates, `4 × input` decoded bytes, `max_scan_bytes`) + **per-value HMAC fingerprints** on every decoded/normalized candidate of secrets previously seen in responses.
+- **Latency & Size Budget:** Explicit `max_scan_bytes` (default `2 MiB`). Payloads exceeding `max_scan_bytes` or the decoding budget automatically taint `secret_seen` without unbounded scanning (fail-closed DLP limit denial outbound).
 
 ### 3.7 Hybrid BM25 Lazy-Loader & Honest `stats`
 - `lazy_loading.mode: auto | always | off` (`auto` activates when total verified tools > `threshold_tools` [default 15]; users on Claude Code with native Tool Search can set `off`).

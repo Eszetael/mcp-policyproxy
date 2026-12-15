@@ -144,7 +144,11 @@ impl Proxy {
                 .into_owned()
             })
             .collect();
-        let dlp = Dlp::new(config.dlp.max_scan_bytes, config.dlp.detectors.clone());
+        let dlp = Dlp::with_decode_depth(
+            config.dlp.max_scan_bytes,
+            config.dlp.detectors.clone(),
+            usize::from(config.dlp.decode_depth),
+        );
         let compiled = policy::CompiledPolicy::compile(&config).unwrap_or_else(|error| {
             tracing::error!(%error, "policy compilation failed; denying every call");
             policy::CompiledPolicy::fail_closed(&config)

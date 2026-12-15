@@ -1,10 +1,11 @@
+mod decode;
+
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
 use hmac::{Hmac, Mac};
 use rand::RngCore;
 use regex::Regex;
 use serde_json::Value;
 use sha2::Sha256;
-use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::OnceLock;
 use unicode_normalization::UnicodeNormalization;
@@ -16,6 +17,7 @@ pub struct Dlp {
     key: [u8; 32],
     max_scan_bytes: usize,
     detectors: Vec<String>,
+    decode_depth: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -44,12 +46,21 @@ struct Detection {
 
 impl Dlp {
     pub fn new(max_scan_bytes: usize, detectors: Vec<String>) -> Self {
+        Self::with_decode_depth(max_scan_bytes, detectors, decode::DEFAULT_DECODE_DEPTH)
+    }
+
+    pub fn with_decode_depth(
+        max_scan_bytes: usize,
+        detectors: Vec<String>,
+        decode_depth: usize,
+    ) -> Self {
         let mut key = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut key);
         Self {
             key,
             max_scan_bytes,
             detectors,
+            decode_depth: decode_depth.clamp(1, 4),
         }
     }
 
@@ -66,13 +77,20 @@ impl Dlp {
             value: value.clone(),
             ..ScanResult::default()
         };
+        let mut budget_exceeded = false;
         let mut state = ScanState {
             redactions: &mut out.redactions,
             detections: &mut out.detections,
             fingerprints: &mut out.fingerprints,
             detectors: &mut out.detectors,
+            budget_exceeded: &mut budget_exceeded,
         };
         self.walk(&mut out.value, redact, &mut state);
+        if budget_exceeded {
+            // Fail closed like the existing oversize path: callers taint
+            // `secret_seen` and outbound block / DLP limit deny the call.
+            out.oversized = true;
+        }
         out
     }
 
@@ -96,6 +114,10 @@ impl Dlp {
         // (e.g. an opaque resource cover), so check it as one candidate.
         let blob = value.to_string();
         self.text_has_known_fingerprint(&blob, fingerprints)
+    }
+
+    fn decoded_candidates(&self, input: &str) -> decode::DecodedCandidates {
+        decode::decode_candidates(input, self.decode_depth, self.max_scan_bytes)
     }
 
     fn walk_fingerprints(&self, value: &Value, fingerprints: &HashSet<String>, matched: &mut bool) {
@@ -127,7 +149,16 @@ impl Dlp {
     }
 
     fn text_has_known_fingerprint(&self, input: &str, fingerprints: &HashSet<String>) -> bool {
-        for candidate in decoded_candidates(input) {
+        let decoded = self.decoded_candidates(input);
+        if decoded.budget_exceeded {
+            return true;
+        }
+        let mut candidates = decoded.candidates;
+        let normalized = normalize(input);
+        if !candidates.iter().any(|candidate| candidate == &normalized) {
+            candidates.insert(0, normalized.clone());
+        }
+        for candidate in candidates {
             for detection in secret_matches_direct(&candidate, &self.detectors) {
                 if fingerprints.contains(&fingerprint(&self.key, &detection.secret)) {
                     return true;
@@ -140,7 +171,13 @@ impl Dlp {
     fn walk(&self, value: &mut Value, redact: bool, state: &mut ScanState<'_>) {
         match value {
             Value::String(s) => {
-                let found = detect_all(s, &self.detectors);
+                let found = detect_all(
+                    s,
+                    &self.detectors,
+                    self.decode_depth,
+                    self.max_scan_bytes,
+                    state.budget_exceeded,
+                );
                 self.record(found, s, redact, state);
             }
             Value::Array(values) => {
@@ -154,7 +191,13 @@ impl Dlp {
                 let original = std::mem::take(map);
                 for (key, mut value) in original {
                     self.walk(&mut value, redact, state);
-                    let found = detect_all(&key, &self.detectors);
+                    let found = detect_all(
+                        &key,
+                        &self.detectors,
+                        self.decode_depth,
+                        self.max_scan_bytes,
+                        state.budget_exceeded,
+                    );
                     let mut key_detections = 0;
                     let mut placeholder_count = 0;
                     for detection in &found {
@@ -213,6 +256,7 @@ struct ScanState<'a> {
     detections: &'a mut usize,
     fingerprints: &'a mut Vec<String>,
     detectors: &'a mut Vec<String>,
+    budget_exceeded: &'a mut bool,
 }
 
 /// Normalize a candidate: NFKC plus removal of zero-width/bidi controls and
@@ -293,10 +337,17 @@ fn placeholder(detector: &str, key: &[u8], secret: &str) -> String {
     format!("[REDACTED:{detector}:{}]", &fingerprint(key, secret)[..8])
 }
 
-/// Detect every direct occurrence plus URL/base64 decoded variants. Matches
+/// Detect every direct occurrence plus decoded variants (percent, base64*,
+/// hex, split-line/concatenation windows, bounded multi-layer BFS). Matches
 /// are deduplicated by detector+secret so the same secret seen both directly
 /// and encoded is redacted and fingerprinted once.
-fn detect_all(input: &str, enabled: &[String]) -> Vec<Detection> {
+fn detect_all(
+    input: &str,
+    enabled: &[String],
+    decode_depth: usize,
+    max_scan_bytes: usize,
+    budget_exceeded: &mut bool,
+) -> Vec<Detection> {
     let normalized = normalize(input);
     let unchanged = normalized == input;
     let mut found = secret_matches_direct_with_spans(&normalized, enabled, unchanged);
@@ -304,7 +355,15 @@ fn detect_all(input: &str, enabled: &[String]) -> Vec<Detection> {
         .iter()
         .map(|detection| (detection.detector.clone(), detection.secret.clone()))
         .collect::<HashSet<_>>();
-    for candidate in decoded_candidates(input) {
+    let decoded = decode::decode_candidates(input, decode_depth, max_scan_bytes);
+    if decoded.budget_exceeded {
+        *budget_exceeded = true;
+    }
+    let mut candidates = decoded.candidates;
+    if !candidates.iter().any(|candidate| candidate == &normalized) {
+        candidates.insert(0, normalized.clone());
+    }
+    for candidate in candidates {
         if candidate == normalized {
             continue;
         }
@@ -322,70 +381,10 @@ fn detect_all(input: &str, enabled: &[String]) -> Vec<Detection> {
     found
 }
 
-/// Direct + decoded candidate strings. The first entry is always the
-/// normalized original; later entries are whole-string URL/base64 decodes and
-/// long base64-looking tokens (for JSON fields such as `{"data":"..."}`).
+/// Direct + decoded candidate strings (bounded multi-layer BFS, default depth
+/// 3). The first entry is the normalized original.
 pub fn decoded_candidates(input: &str) -> Vec<String> {
-    use std::collections::HashSet;
-
-    let mut candidates = Vec::new();
-    let mut seen = HashSet::<String>::new();
-    let normalized = normalize(input);
-    seen.insert(normalized.clone());
-    candidates.push(normalized);
-    let mut push = |candidate: String| {
-        if seen.insert(candidate.clone()) {
-            candidates.push(candidate);
-        }
-    };
-    let percent_decoded = urlencoding::decode(input).unwrap_or(Cow::Borrowed(input));
-    push(normalize(&percent_decoded));
-    if input.len() >= 20 {
-        use base64::Engine;
-        for engine in [
-            &base64::engine::general_purpose::STANDARD,
-            &base64::engine::general_purpose::STANDARD_NO_PAD,
-            &base64::engine::general_purpose::URL_SAFE,
-            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-        ] {
-            if let Ok(bytes) = engine.decode(input)
-                && let Ok(text) = std::str::from_utf8(&bytes)
-            {
-                push(normalize(text));
-                break;
-            }
-        }
-    }
-    for token in base64_tokens(input) {
-        use base64::Engine;
-        for engine in [
-            &base64::engine::general_purpose::STANDARD,
-            &base64::engine::general_purpose::STANDARD_NO_PAD,
-            &base64::engine::general_purpose::URL_SAFE,
-            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-        ] {
-            if let Ok(bytes) = engine.decode(token)
-                && let Ok(text) = std::str::from_utf8(&bytes)
-            {
-                push(normalize(text));
-                break;
-            }
-        }
-    }
-    candidates
-}
-
-/// Long base64-looking substrings inside a larger text (e.g. JSON fields).
-fn base64_tokens(input: &str) -> Vec<&str> {
-    static TOKENS: OnceLock<Regex> = OnceLock::new();
-    let pattern = TOKENS.get_or_init(|| {
-        Regex::new(r"[A-Za-z0-9_+/\-]{20,}={0,2}").expect("static base64 token regex")
-    });
-    pattern
-        .find_iter(input)
-        .map(|found| found.as_str())
-        .filter(|token| token.len() >= 20)
-        .collect()
+    decode::decode_candidates(input, decode::DEFAULT_DECODE_DEPTH, usize::MAX).candidates
 }
 
 fn secret_matches_direct_with_spans(
@@ -432,6 +431,26 @@ fn secret_matches_direct(input: &str, enabled: &[String]) -> Vec<Detection> {
     secret_matches_direct_with_spans(input, enabled, false)
 }
 
+const DETECTOR_PREFIXES: &[&str] = &[
+    "AKIA",
+    "ASIA",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "xoxb-",
+    "xoxp-",
+    "xoxr-",
+    "sk-ant-",
+    "sk-proj-",
+    "sk_live_",
+    "rk_live_",
+    "-----BEGIN",
+    "://",
+];
+
 /// Case-insensitive prefix pre-filter. Anything that cannot plausibly contain
 /// a detector trigger is skipped before running the regular expressions.
 fn prefilter_matches(input: &str) -> bool {
@@ -439,25 +458,7 @@ fn prefilter_matches(input: &str) -> bool {
     let matcher = PREFILTER.get_or_init(|| {
         AhoCorasickBuilder::new()
             .ascii_case_insensitive(true)
-            .build([
-                "AKIA",
-                "ASIA",
-                "ghp_",
-                "gho_",
-                "ghu_",
-                "ghs_",
-                "ghr_",
-                "github_pat_",
-                "xoxb-",
-                "xoxp-",
-                "xoxr-",
-                "sk-ant-",
-                "sk-proj-",
-                "sk_live_",
-                "rk_live_",
-                "-----BEGIN",
-                "://",
-            ])
+            .build(DETECTOR_PREFIXES)
             .expect("static prefix pre-filter")
     });
     matcher.is_match(input)
@@ -480,6 +481,7 @@ fn detector_patterns() -> &'static [(&'static str, Regex)] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine;
     #[test]
     fn redacts_only_high_confidence_tokens_and_fingerprints() {
         let d = Dlp::new(2048, vec!["aws".into()]);
@@ -572,6 +574,161 @@ mod tests {
                     .starts_with("[REDACTED:private_key:"),
                 "unexpected redaction for {header}: {scan:?}"
             );
+        }
+    }
+
+    fn all_detectors() -> Vec<String> {
+        [
+            "aws",
+            "github",
+            "slack_xox",
+            "anthropic",
+            "openai_proj",
+            "stripe",
+            "private_key",
+            "db_url",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+    }
+
+    fn hex_encode(text: &str) -> String {
+        text.as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    fn hex_with_separator(text: &str, separator: char) -> String {
+        text.as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<Vec<_>>()
+            .join(&separator.to_string())
+    }
+
+    #[test]
+    fn detects_encoded_and_split_secret_variants() {
+        let secret = "AKIAIOSFODNN7EXAMPLE";
+        let d = Dlp::new(1 << 20, all_detectors());
+        let lower = hex_encode(secret);
+        let upper = lower.to_ascii_uppercase();
+        let base64 = base64::engine::general_purpose::STANDARD.encode(secret);
+        let nested = base64::engine::general_purpose::STANDARD.encode(&base64);
+        let percent_base64 = urlencoding::encode(&base64).into_owned();
+        let mut mime76 = String::new();
+        let padded = format!("{} {}", "A".repeat(40), secret);
+        let padded_base64 = base64::engine::general_purpose::STANDARD.encode(padded.as_bytes());
+        for chunk in padded_base64.as_bytes().chunks(76) {
+            mime76.push_str(std::str::from_utf8(chunk).unwrap());
+            mime76.push('\n');
+        }
+        let mut pem64 = String::new();
+        for chunk in padded_base64.as_bytes().chunks(64) {
+            pem64.push_str(std::str::from_utf8(chunk).unwrap());
+            pem64.push('\r');
+            pem64.push('\n');
+        }
+        let cases = vec![
+            ("hex_lower", lower),
+            ("hex_upper", upper),
+            ("hex_colon", hex_with_separator(secret, ':')),
+            ("hex_space", hex_with_separator(secret, ' ')),
+            ("split_lines", "AKIAIOSFOD\nNN7EXAMPLE".to_owned()),
+            ("concat", r#""AKIAIOSFOD" + "NN7EXAMPLE""#.to_owned()),
+            ("base64", base64),
+            ("base64_mime76", mime76),
+            ("base64_pem64", pem64),
+            ("base64_nested", nested),
+            ("percent_base64", percent_base64),
+        ];
+        for (label, encoded) in cases {
+            let scan = d.scan(&serde_json::json!({"text": encoded}), true);
+            assert!(
+                !scan.oversized,
+                "{label}: unexpected budget/oversize {scan:?}"
+            );
+            assert!(scan.detections >= 1, "missed {label}: {scan:?}");
+            assert!(
+                !scan.value.to_string().contains(secret),
+                "{label}: secret survived redaction: {scan:?}"
+            );
+            assert!(
+                !scan.value.to_string().contains(&encoded),
+                "{label}: encoded form survived redaction: {scan:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn previously_seen_fingerprint_matches_hex_transform() {
+        let secret = "AKIAIOSFODNN7EXAMPLE";
+        let d = Dlp::new(1 << 20, all_detectors());
+        let seen = d.scan(&serde_json::json!({"text": secret}), false);
+        let fingerprints = seen.fingerprints.into_iter().collect::<HashSet<_>>();
+        assert!(!fingerprints.is_empty());
+        for candidate in [
+            hex_encode(secret),
+            hex_encode(secret).to_ascii_uppercase(),
+            hex_with_separator(secret, ':'),
+            base64::engine::general_purpose::STANDARD.encode(secret),
+            base64::engine::general_purpose::STANDARD
+                .encode(base64::engine::general_purpose::STANDARD.encode(secret)),
+            "AKIAIOSFOD\nNN7EXAMPLE".into(),
+        ] {
+            assert!(
+                d.contains_known_fingerprint(
+                    &serde_json::json!({"data": candidate}),
+                    &fingerprints
+                ),
+                "fingerprint missed transformed secret: {candidate}"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_depth_one_does_not_reach_nested_base64() {
+        let secret = "AKIAIOSFODNN7EXAMPLE";
+        let nested = base64::engine::general_purpose::STANDARD
+            .encode(base64::engine::general_purpose::STANDARD.encode(secret));
+        let depth1 = Dlp::with_decode_depth(1 << 20, all_detectors(), 1);
+        let shallow = depth1.scan(&serde_json::json!({"text": nested}), false);
+        // Depth 1 preserves v0.1 single-layer behaviour: the nested secret is
+        // not reached and no depth-budget failure is raised.
+        assert_eq!(shallow.detections, 0, "{shallow:?}");
+        assert!(!shallow.oversized, "{shallow:?}");
+        assert!(!shallow.value.to_string().contains(secret));
+        let depth3 = Dlp::with_decode_depth(1 << 20, all_detectors(), 3);
+        let deep = depth3.scan(&serde_json::json!({"text": nested}), false);
+        assert!(deep.detections >= 1, "{deep:?}");
+    }
+
+    #[test]
+    fn deeply_nested_base64_hits_budget_fail_closed_not_loop() {
+        let d = Dlp::with_decode_depth(1 << 20, all_detectors(), 3);
+        let mut encoded = "AKIAIOSFODNN7EXAMPLE".to_owned();
+        for _ in 0..10 {
+            encoded = base64::engine::general_purpose::STANDARD.encode(encoded.as_bytes());
+        }
+        let scan = d.scan(&serde_json::json!({"text": encoded}), false);
+        assert!(
+            scan.oversized || scan.detections >= 1,
+            "nested budget must taint or deny: {scan:?}"
+        );
+    }
+
+    #[test]
+    fn zero_false_positives_on_benign_corpus_and_cargo_lock() {
+        let d = Dlp::new(1 << 20, all_detectors());
+        let corpus = include_str!("../tests/fixtures/dlp_fp_corpus.txt");
+        let cargo_lock = include_str!("../Cargo.lock");
+        for (label, text) in [("corpus", corpus), ("cargo_lock", cargo_lock)] {
+            let scan = d.scan(&serde_json::json!({"text": text}), true);
+            assert_eq!(scan.detections, 0, "{label}: false positive: {scan:?}");
+            assert_eq!(scan.redactions, 0, "{label}: unexpected redaction");
+            assert!(!scan.oversized, "{label}: budget false positive");
+            assert_eq!(scan.value["text"], text);
         }
     }
 }

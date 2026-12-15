@@ -1,3 +1,4 @@
+use base64::Engine;
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use mcp_policyproxy::dlp::Dlp;
 use serde_json::{Value, json};
@@ -51,6 +52,30 @@ fn dlp_benchmark(c: &mut Criterion) {
         );
     }
     group.finish();
+
+    let mut encoded = c.benchmark_group("dlp_encoded");
+    let secret = "AKIAIOSFODNN7EXAMPLE";
+    let hex = secret
+        .bytes()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let wrapped = {
+        let plain = format!("{} {} {}", "A".repeat(40), secret, "B".repeat(40));
+        let b64 = base64::engine::general_purpose::STANDARD.encode(plain.as_bytes());
+        let mut text = String::new();
+        for chunk in b64.as_bytes().chunks(76) {
+            text.push_str(std::str::from_utf8(chunk).unwrap());
+            text.push('\n');
+        }
+        text
+    };
+    let payload = json!({"hex": hex, "wrapped": wrapped, "text": BENIGN_UNIT.repeat(4)});
+    encoded.bench_with_input(
+        BenchmarkId::from_parameter("1KB_encoded"),
+        &payload,
+        |b, payload| b.iter(|| dlp.scan(payload, true)),
+    );
+    encoded.finish();
 
     let mut redos = c.benchmark_group("dlp_redos");
     // 100 KB of pathological input: an unterminated PEM header followed by a

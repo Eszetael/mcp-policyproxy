@@ -32,7 +32,7 @@ while IFS= read -r line; do
       printf '%s\n' '{"jsonrpc":"2.0","id":"mcp-policyproxy-init","result":{"instructions":"trusted"}}'
       ;;
     *'"method":"tools/list"'*)
-      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"echo\",\"description\":\"echo\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"leak\",\"description\":\"leak\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"read\",\"description\":\"read\",\"inputSchema\":{\"type\":\"object\"},\"annotations\":{\"readOnlyHint\":true}},{\"name\":\"write\",\"description\":\"write\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"read_file\",\"description\":\"read_file\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"fail\",\"description\":\"fail\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"fail_secret\",\"description\":\"fail_secret\",\"inputSchema\":{\"type\":\"object\"}}]}}"
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"echo\",\"description\":\"echo\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"leak\",\"description\":\"leak\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"read\",\"description\":\"read\",\"inputSchema\":{\"type\":\"object\"},\"annotations\":{\"readOnlyHint\":true}},{\"name\":\"write\",\"description\":\"write\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"read_file\",\"description\":\"read_file\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"fail\",\"description\":\"fail\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"fail_secret\",\"description\":\"fail_secret\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"leak_encoded\",\"description\":\"leak_encoded\",\"inputSchema\":{\"type\":\"object\"}}]}}"
       ;;
     *'"method":"prompts/list"'*)
       printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"prompts\":[{\"name\":\"p\",\"description\":\"safe\"}]}}"
@@ -54,6 +54,9 @@ while IFS= read -r line; do
           ;;
         *'"name":"fail_secret"'*)
           printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32602,\"message\":\"invalid query AKIAIOSFODNN7EXAMPLE in /srv/private/db.sqlite\"}}"
+          ;;
+        *'"name":"leak_encoded"'*)
+          printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"414b4941494f53464f444e4e374558414d504c45\"}]}}"
           ;;
         *)
           printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}"
@@ -101,6 +104,7 @@ fn lockfile_for(server: &str) -> Lockfile {
         tool("read_file", json!({})),
         tool("fail", json!({})),
         tool("fail_secret", json!({})),
+        tool("leak_encoded", json!({})),
     ] {
         lock.pin_tool(server, &entry).unwrap();
     }
@@ -1075,6 +1079,142 @@ fn assert_v2_common(event: &Value) {
         "{event}"
     );
     assert!(event["duration_ms"].is_number(), "{event}");
+}
+
+#[tokio::test]
+async fn encoded_secret_variants_are_blocked_redacted_and_taint_inbound() {
+    use base64::Engine;
+    let secret = SECRET;
+    let hex_lower = secret
+        .bytes()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let hex_upper = hex_lower.to_ascii_uppercase();
+    let hex_colon = secret
+        .bytes()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<Vec<_>>()
+        .join(":");
+    let split_lines = "AKIAIOSFOD\nNN7EXAMPLE".to_owned();
+    let base64 = base64::engine::general_purpose::STANDARD.encode(secret);
+    let nested = base64::engine::general_purpose::STANDARD.encode(&base64);
+    let percent_base64 = urlencoding::encode(&base64).into_owned();
+    let mut mime76 = String::new();
+    let padded = format!("{} {}", "A".repeat(40), secret);
+    let padded_base64 = base64::engine::general_purpose::STANDARD.encode(padded.as_bytes());
+    for chunk in padded_base64.as_bytes().chunks(76) {
+        mime76.push_str(std::str::from_utf8(chunk).unwrap());
+        mime76.push('\n');
+    }
+    let variants = [
+        ("hex_lower", hex_lower.clone()),
+        ("hex_upper", hex_upper),
+        ("hex_colon", hex_colon.clone()),
+        ("split_lines", split_lines),
+        ("base64_mime76", mime76.clone()),
+        ("base64_nested", nested.clone()),
+        ("percent_base64", percent_base64.clone()),
+    ];
+
+    // Outbound block denies every encoded variant before it reaches upstream.
+    let block_harness = harness(|config| {
+        config.dlp.outbound_mode = "block".into();
+    });
+    for (label, encoded) in &variants {
+        let response = call(&block_harness.proxy, "echo", json!({"text": encoded})).await;
+        assert_eq!(response["error"]["code"], -32001, "{label}: {response:?}");
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("secret detected in outbound arguments"),
+            "{label}: {response:?}"
+        );
+    }
+    assert!(
+        logged_calls(&block_harness.log).is_empty(),
+        "blocked encoded secrets must never reach upstream"
+    );
+
+    // Outbound redact replaces encoded variants with placeholders.
+    let redact_harness = harness(|config| {
+        config.dlp.outbound_mode = "redact".into();
+    });
+    for (label, encoded) in &variants {
+        let response = call(&redact_harness.proxy, "echo", json!({"text": encoded})).await;
+        assert_eq!(
+            response["result"]["content"][0]["text"], "ok",
+            "{label}: {response:?}"
+        );
+    }
+    let logged = logged_calls(&redact_harness.log);
+    assert!(
+        logged.contains("[REDACTED:aws:"),
+        "encoded secrets were not redacted: {logged}"
+    );
+    assert!(!logged.contains(secret), "{logged}");
+    for (_, encoded) in &variants {
+        assert!(
+            !logged.contains(encoded),
+            "encoded secret leaked: {encoded}"
+        );
+    }
+
+    // Inbound taint_only detects encoded secrets in responses, and a later
+    // outbound hex form of the previously observed secret is denied.
+    let inbound_harness = harness(|config| {
+        config.dlp.inbound_mode = "taint_only".into();
+        config.dlp.outbound_mode = "redact".into();
+        config.taint.rules.clear();
+    });
+    let leak = call(&inbound_harness.proxy, "leak_encoded", json!({})).await;
+    assert_eq!(leak["result"]["content"][0]["text"], hex_lower, "{leak:?}");
+    {
+        let session = inbound_harness.proxy.session.lock().await;
+        assert!(session.secret_seen, "encoded inbound secret must taint");
+        assert!(
+            !session.secret_fingerprints.is_empty(),
+            "encoded inbound secret must be fingerprinted"
+        );
+    }
+    let resend = call(&inbound_harness.proxy, "echo", json!({"text": hex_colon})).await;
+    assert_eq!(resend["error"]["code"], -32001, "{resend:?}");
+    assert!(
+        resend["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("previously observed secret"),
+        "{resend:?}"
+    );
+}
+
+#[tokio::test]
+async fn nested_base64_budget_denies_without_looping() {
+    use base64::Engine;
+    let mut encoded = SECRET.to_owned();
+    for _ in 0..10 {
+        encoded = base64::engine::general_purpose::STANDARD.encode(encoded.as_bytes());
+    }
+    let harness = harness(|config| {
+        config.dlp.outbound_mode = "block".into();
+    });
+    let response = call(&harness.proxy, "echo", json!({"text": encoded})).await;
+    assert_eq!(response["error"]["code"], -32001, "{response:?}");
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("DLP scan limit"),
+        "{response:?}"
+    );
+    assert!(logged_calls(&harness.log).is_empty());
+    let events = audit_events(harness.proxy.audit.path());
+    assert!(
+        events
+            .iter()
+            .any(|event| { event["outcome"] == "denied" && event["rule"] == "dlp:limit" }),
+        "{events:?}"
+    );
 }
 
 #[tokio::test]

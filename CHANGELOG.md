@@ -21,11 +21,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `stats` reads mixed v1+v2 audit files, reports p50/p95 `duration_ms` per
   server and elicitation counters for approved, declined, cancelled, timeout
   and unsupported outcomes.
+- DLP decoding hardening: hex secrets (`[0-9a-fA-F]{40,}`, lower/upper, and
+  `:`/space-separated pairs), base64 wrapped at 64/76 columns (MIME/PEM,
+  standard and URL-safe), secrets split across lines or `" + "` string
+  concatenation, and bounded multi-layer BFS decoding over percent/base64/hex
+  (`max_depth` 3, `max_candidates` 64, decoded-byte and `max_scan_bytes`
+  budgets). HMAC fingerprints are checked on every decoded and normalized
+  candidate. Audited `rule` for budget/limit remains `dlp:limit`.
+- Optional `dlp.decode_depth` (`1..=4`, default `3`; `1` caps decoding at one
+  layer). Path `arg_constraints`/self-protect candidates use the same bounded
+  decoder.
 
 ### Changed
 
 - Audit lines are serialized into one buffer and appended with a single
   `write_all` (including the trailing newline), preventing interleaved lines.
+
+### Behavior change
+
+- DLP now detects base64/hex/line-split/multi-layer encoded secrets by default
+  (`dlp.decode_depth: 3`), so payloads that previously passed v0.1 DLP can now
+  be redacted or denied. Exceeding the decoding budget fails closed (taint
+  `secret_seen` / DLP limit denial) instead of looping. Set
+  `dlp.decode_depth: 1` for single-layer v0.1-compatible decoding depth.
 
 ## [0.1.1] - 2026-12-15
 

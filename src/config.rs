@@ -81,6 +81,9 @@ pub struct DlpConfig {
     pub outbound_mode: String,
     pub max_scan_bytes: usize,
     pub detectors: Vec<String>,
+    /// Multi-layer decoding depth for DLP candidates (1..=4; 1 preserves
+    /// v0.1 single-layer behaviour, default 3).
+    pub decode_depth: u8,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -215,6 +218,7 @@ impl Default for DlpConfig {
             .into_iter()
             .map(str::to_owned)
             .collect(),
+            decode_depth: 3,
         }
     }
 }
@@ -312,6 +316,9 @@ impl Config {
         }
         if self.defaults.max_frame_bytes == 0 || self.dlp.max_scan_bytes == 0 {
             return Err("frame and scan limits must be positive".into());
+        }
+        if !(1..=4).contains(&self.dlp.decode_depth) {
+            return Err("dlp.decode_depth must be between 1 and 4".into());
         }
         if self.defaults.elicitation_timeout_ms == 0 {
             return Err("elicitation_timeout_ms must be positive".into());
@@ -414,6 +421,22 @@ servers:
                 "pattern {pattern:?} must be rejected at config validation"
             );
         }
+    }
+
+    #[test]
+    fn dlp_decode_depth_is_validated_and_defaults_to_three() {
+        let base = "version: 1\ndlp:\n  decode_depth: ";
+        let parse = |value: &str| -> Config {
+            serde_saphyr::from_str(&format!("{base}{value}\n")).unwrap()
+        };
+        assert_eq!(parse("3").dlp.decode_depth, 3);
+        assert!(parse("1").validate().is_ok());
+        assert!(parse("4").validate().is_ok());
+        assert!(parse("0").validate().is_err());
+        assert!(parse("5").validate().is_err());
+        let default: Config = serde_saphyr::from_str("version: 1\n").unwrap();
+        assert_eq!(default.dlp.decode_depth, 3);
+        assert!(default.validate().is_ok());
     }
 
     #[test]
