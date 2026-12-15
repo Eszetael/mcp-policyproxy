@@ -185,6 +185,24 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
             println!("Secrets redacted: {}", stats.secrets_redacted);
             println!("Upfront Context Saved: {}", stats.upfront_context_saved);
             println!("Net Tokens Saved: {}", stats.net_tokens_saved);
+            for (server, durations) in &stats.duration_ms_by_server {
+                println!(
+                    "Duration {server}: p50={}ms p95={}ms (n={})",
+                    durations.p50, durations.p95, durations.count
+                );
+            }
+            for status in [
+                "approved",
+                "declined",
+                "cancelled",
+                "timeout",
+                "unsupported",
+            ] {
+                println!(
+                    "Elicitation {status}: {}",
+                    stats.elicitation_counts.get(status).copied().unwrap_or(0)
+                );
+            }
             Ok(())
         }
     }

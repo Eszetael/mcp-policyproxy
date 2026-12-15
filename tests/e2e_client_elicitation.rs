@@ -435,3 +435,131 @@ done
     }
     proxy.upstreams.shutdown().await;
 }
+
+fn audit_events(dir: &Path) -> Vec<Value> {
+    std::fs::read_to_string(dir.join("audit.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+fn last_call_event(dir: &Path) -> Value {
+    audit_events(dir)
+        .into_iter()
+        .rev()
+        .find(|event| event["action"] == "call" && event["tool"] == "danger")
+        .expect("call audit event")
+}
+
+fn assert_elicitation_event(event: &Value, outcome: &str, expected_outcome: &str) {
+    assert_eq!(event["schema"], 2, "{event}");
+    assert!(event["ts_ms"].as_u64().unwrap_or(0) > 0, "{event}");
+    assert_eq!(event["elicitation"], expected_outcome, "{event}");
+    assert_eq!(event["rule"], "taint[0]", "{event}");
+    assert_eq!(event["outcome"], outcome, "{event}");
+    assert!(
+        event["request_id"]
+            .as_str()
+            .is_some_and(|id| id.len() == 64 && id != "10"),
+        "raw client id must not be logged: {event}"
+    );
+    assert!(event["duration_ms"].is_number(), "{event}");
+}
+
+#[tokio::test]
+async fn confirm_elicitation_outcomes_are_recorded_in_audit_v2() {
+    // Approved.
+    let dir = tempfile::tempdir().unwrap();
+    let (proxy, client, mut rx) = self::proxy(dir.path(), 1_000);
+    initialize(&proxy, true).await;
+    let responder = tokio::spawn(async move {
+        let request = rx.recv().await.expect("elicitation request");
+        assert!(
+            client
+                .dispatch_response(&json!({
+                    "jsonrpc":"2.0","id":request["id"],
+                    "result":{"action":"accept","content":{"approved":true}}
+                }))
+                .await
+        );
+    });
+    let response = call_danger(&proxy).await;
+    assert_eq!(response["result"]["content"][0]["text"], "called");
+    responder.await.unwrap();
+    let event = last_call_event(dir.path());
+    assert_elicitation_event(&event, "allowed", "approved");
+    assert!(event["upstream_request_id"].is_string(), "{event}");
+    assert!(event["upstream_ms"].is_number(), "{event}");
+
+    // Declined.
+    let dir = tempfile::tempdir().unwrap();
+    let (proxy, client, mut rx) = self::proxy(dir.path(), 1_000);
+    initialize(&proxy, true).await;
+    let responder = tokio::spawn(async move {
+        let request = rx.recv().await.expect("elicitation request");
+        assert!(
+            client
+                .dispatch_response(&json!({
+                    "jsonrpc":"2.0","id":request["id"],"result":{"action":"decline"}
+                }))
+                .await
+        );
+    });
+    let response = call_danger(&proxy).await;
+    assert_eq!(response["error"]["code"], -32001);
+    responder.await.unwrap();
+    let event = last_call_event(dir.path());
+    assert_elicitation_event(&event, "denied", "declined");
+    assert!(
+        event["session_labels"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("private")),
+        "{event}"
+    );
+
+    // Timeout.
+    let dir = tempfile::tempdir().unwrap();
+    let (proxy, _client, mut rx) = proxy_with_timeouts(dir.path(), 25, 25);
+    initialize(&proxy, true).await;
+    let response = call_danger(&proxy).await;
+    assert_eq!(response["error"]["code"], -32001);
+    assert_eq!(
+        rx.try_recv().expect("elicitation request")["method"],
+        "elicitation/create"
+    );
+    let event = last_call_event(dir.path());
+    assert_elicitation_event(&event, "denied", "timeout");
+
+    // Cancelled.
+    let dir = tempfile::tempdir().unwrap();
+    let (proxy, client, mut rx) = self::proxy(dir.path(), 1_000);
+    initialize(&proxy, true).await;
+    let responder = tokio::spawn(async move {
+        let request = rx.recv().await.expect("elicitation request");
+        assert!(
+            client
+                .dispatch_response(&json!({
+                    "jsonrpc":"2.0","method":"notifications/cancelled",
+                    "params":{"requestId":request["id"]}
+                }))
+                .await
+        );
+    });
+    let response = call_danger(&proxy).await;
+    assert_eq!(response["error"]["code"], -32001);
+    responder.await.unwrap();
+    let event = last_call_event(dir.path());
+    assert_elicitation_event(&event, "denied", "cancelled");
+
+    // Unsupported (client has no elicitation capability).
+    let dir = tempfile::tempdir().unwrap();
+    let (proxy, _client, mut rx) = self::proxy(dir.path(), 1_000);
+    initialize(&proxy, false).await;
+    let response = call_danger(&proxy).await;
+    assert_eq!(response["error"]["code"], -32001);
+    assert!(rx.try_recv().is_err());
+    let event = last_call_event(dir.path());
+    assert_elicitation_event(&event, "denied", "unsupported");
+}

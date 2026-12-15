@@ -13,6 +13,15 @@ struct CompiledRule {
     on_target: Vec<GlobMatcher>,
 }
 
+/// A deny decision with the stable rule identifier recorded in audit v2.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaintDecision {
+    pub rule: String,
+    /// True when a `confirm` rule degraded to deny because the client has no
+    /// elicitation capability.
+    pub confirm_unsupported: bool,
+}
+
 /// Taint rules compiled once at startup so no glob is built on the hot path.
 #[derive(Debug, Clone)]
 pub struct CompiledTaint {
@@ -57,6 +66,48 @@ impl CompiledTaint {
         }
     }
 
+    pub fn deny_decision(
+        &self,
+        session: &Session,
+        labels: &[String],
+        server: &str,
+        tool: &str,
+    ) -> Option<TaintDecision> {
+        if self.fail_closed {
+            return Some(TaintDecision {
+                rule: "taint:fail_closed".into(),
+                confirm_unsupported: false,
+            });
+        }
+        self.rules.iter().enumerate().find_map(|(index, rule)| {
+            if !rule_matches(rule, session, labels, server, tool) {
+                return None;
+            }
+            let deny = rule.action == "deny"
+                || (rule.action == "confirm" && !session.elicitation_supported);
+            deny.then(|| TaintDecision {
+                rule: format!("taint[{index}]"),
+                confirm_unsupported: rule.action == "confirm",
+            })
+        })
+    }
+
+    pub fn confirm_rule(
+        &self,
+        session: &Session,
+        labels: &[String],
+        server: &str,
+        tool: &str,
+    ) -> Option<String> {
+        if self.fail_closed || !session.elicitation_supported {
+            return None;
+        }
+        self.rules.iter().enumerate().find_map(|(index, rule)| {
+            (rule.action == "confirm" && rule_matches(rule, session, labels, server, tool))
+                .then(|| format!("taint[{index}]"))
+        })
+    }
+
     pub fn should_deny(
         &self,
         session: &Session,
@@ -64,14 +115,7 @@ impl CompiledTaint {
         server: &str,
         tool: &str,
     ) -> bool {
-        if self.fail_closed {
-            return true;
-        }
-        self.matching_rules(session, labels, server, tool)
-            .any(|rule| {
-                rule.action == "deny"
-                    || (rule.action == "confirm" && !session.elicitation_supported)
-            })
+        self.deny_decision(session, labels, server, tool).is_some()
     }
 
     pub fn should_confirm(
@@ -81,49 +125,40 @@ impl CompiledTaint {
         server: &str,
         tool: &str,
     ) -> bool {
-        if self.fail_closed {
-            return false;
-        }
-        session.elicitation_supported
-            && self
-                .matching_rules(session, labels, server, tool)
-                .any(|rule| rule.action == "confirm")
+        self.confirm_rule(session, labels, server, tool).is_some()
     }
+}
 
-    fn matching_rules<'a>(
-        &'a self,
-        session: &'a Session,
-        labels: &'a [String],
-        server: &'a str,
-        tool: &'a str,
-    ) -> impl Iterator<Item = &'a CompiledRule> + 'a {
-        self.rules.iter().filter(move |rule| {
-            let exempt = rule.exempt_tools.iter().any(|item| {
-                item.server.eq_ignore_ascii_case(server) && item.tool.eq_ignore_ascii_case(tool)
-            });
-            if exempt {
-                return false;
-            }
-            // `secret_seen` is a synthetic taint label: an observed secret
-            // taints the session even when the source server carries no
-            // `private` label.
-            let secret_taint = session.secret_seen
-                && rule
-                    .when_tainted
-                    .iter()
-                    .any(|matcher| matcher.is_match("secret_seen"));
-            let tainted = secret_taint
-                || rule
-                    .when_tainted
-                    .iter()
-                    .any(|matcher| session.labels.iter().any(|label| matcher.is_match(label)));
-            let target = rule
-                .on_target
-                .iter()
-                .any(|matcher| labels.iter().any(|label| matcher.is_match(label)));
-            tainted && target
-        })
+fn rule_matches(
+    rule: &CompiledRule,
+    session: &Session,
+    labels: &[String],
+    server: &str,
+    tool: &str,
+) -> bool {
+    let exempt = rule.exempt_tools.iter().any(|item| {
+        item.server.eq_ignore_ascii_case(server) && item.tool.eq_ignore_ascii_case(tool)
+    });
+    if exempt {
+        return false;
     }
+    // `secret_seen` is a synthetic taint label: an observed secret taints the
+    // session even when the source server carries no `private` label.
+    let secret_taint = session.secret_seen
+        && rule
+            .when_tainted
+            .iter()
+            .any(|matcher| matcher.is_match("secret_seen"));
+    let tainted = secret_taint
+        || rule
+            .when_tainted
+            .iter()
+            .any(|matcher| session.labels.iter().any(|label| matcher.is_match(label)));
+    let target = rule
+        .on_target
+        .iter()
+        .any(|matcher| labels.iter().any(|label| matcher.is_match(label)));
+    tainted && target
 }
 
 fn compile_taint_glob(pattern: &str) -> Result<GlobMatcher, String> {

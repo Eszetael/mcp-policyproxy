@@ -7,7 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-No unreleased changes.
+### Added
+
+- Audit v2 (`schema: 2`, additive and backwards compatible): `ts_ms`,
+  keyed-HMAC `request_id` (raw client ids are never logged),
+  `upstream_request_id`, `duration_ms`, `upstream_ms`, `elicitation`
+  (`approved | declined | cancelled | timeout | unsupported`), stable `rule`
+  identifiers (`taint[0]`, `arg_constraints[server/tool#0]`, `self_protect`,
+  `lockfile:quarantine`, `dlp:block:<detector>`, `unknown_method`, ...) and
+  `session_labels` at taint decisions. Older v1 records still parse as
+  `schema: 1`, and audit records still contain no arguments or response
+  bodies.
+- `stats` reads mixed v1+v2 audit files, reports p50/p95 `duration_ms` per
+  server and elicitation counters for approved, declined, cancelled, timeout
+  and unsupported outcomes.
+
+### Changed
+
+- Audit lines are serialized into one buffer and appended with a single
+  `write_all` (including the trailing newline), preventing interleaved lines.
 
 ## [0.1.1] - 2026-12-15
 

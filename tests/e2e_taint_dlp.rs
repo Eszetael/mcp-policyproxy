@@ -133,6 +133,10 @@ struct Harness {
 }
 
 fn harness(setup: impl FnOnce(&mut Config)) -> Harness {
+    harness_with_lockfile(setup, lockfile_for("mock"))
+}
+
+fn harness_with_lockfile(setup: impl FnOnce(&mut Config), lockfile: Lockfile) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("calls.log");
     let script = MOCK_SCRIPT.replace("__LOG__", &log.display().to_string());
@@ -147,7 +151,7 @@ fn harness(setup: impl FnOnce(&mut Config)) -> Harness {
     };
     config.lazy_loading.mode = "off".into();
     setup(&mut config);
-    let proxy = Proxy::new(config, lockfile_for("mock"), dir.path().join("policy.yaml"));
+    let proxy = Proxy::new(config, lockfile, dir.path().join("policy.yaml"));
     Harness {
         _dir: dir,
         proxy,
@@ -1055,4 +1059,156 @@ fn taint_contract_secret_seen_and_default_safe_rule() {
     let scan = dlp.scan(&json!({"text":SECRET}), false);
     fingerprints.extend(scan.fingerprints);
     assert!(dlp.contains_known_fingerprint(&json!({"data":SECRET}), &fingerprints));
+}
+
+fn assert_v2_common(event: &Value) {
+    assert_eq!(event["schema"], 2, "{event}");
+    assert!(event["ts_ms"].as_u64().unwrap_or(0) > 0, "{event}");
+    assert!(
+        event["request_id"]
+            .as_str()
+            .is_some_and(|id| id.len() == 64),
+        "{event}"
+    );
+    assert!(event["duration_ms"].is_number(), "{event}");
+}
+
+#[tokio::test]
+async fn audit_v2_records_rules_for_every_denial_class_without_leaking_arguments() {
+    // DLP block: rule names the detector, and the secret never enters audit.jsonl.
+    let dlp_harness = harness(|config| {
+        config.dlp.outbound_mode = "block".into();
+    });
+    let response = call(&dlp_harness.proxy, "echo", json!({"text": SECRET})).await;
+    assert_eq!(response["error"]["code"], -32001);
+    let events = audit_events(dlp_harness.proxy.audit.path());
+    let event = events
+        .iter()
+        .find(|event| {
+            event["rule"]
+                .as_str()
+                .is_some_and(|rule| rule.starts_with("dlp:block:"))
+        })
+        .expect("dlp block audit event with detector rule");
+    assert_eq!(event["rule"], "dlp:block:aws");
+    assert_v2_common(event);
+    let raw = fs::read_to_string(dlp_harness.proxy.audit.path()).unwrap();
+    assert!(!raw.contains(SECRET), "secret leaked into audit.jsonl");
+
+    // Self-protect: protected path is denied and never logged.
+    let self_harness = harness(|_| {});
+    let protected_path = self_harness.proxy.audit.path().to_path_buf();
+    let response = call(
+        &self_harness.proxy,
+        "read_file",
+        json!({"path": protected_path}),
+    )
+    .await;
+    assert_eq!(response["error"]["code"], -32001);
+    let events = audit_events(self_harness.proxy.audit.path());
+    let event = events
+        .iter()
+        .find(|event| event["rule"] == "self_protect")
+        .expect("self-protect audit event");
+    assert_eq!(event["outcome"], "denied");
+    assert_v2_common(event);
+    let raw = fs::read_to_string(self_harness.proxy.audit.path()).unwrap();
+    let protected_text = protected_path.to_string_lossy();
+    assert!(
+        !raw.contains(protected_text.as_ref()),
+        "protected path leaked into audit.jsonl"
+    );
+
+    // arg_constraints: stable rule id with server/tool/#index.
+    let arg_harness = harness(|config| {
+        config.servers.get_mut("mock").unwrap().arg_constraints = vec![ArgConstraint {
+            tool: "read_file".into(),
+            pointer: "/path".into(),
+            deny_regex: "/secret/".into(),
+        }];
+    });
+    let sent_path = "/repo/secret/data.txt";
+    let response = call(&arg_harness.proxy, "read_file", json!({"path": sent_path})).await;
+    assert_eq!(response["error"]["code"], -32001);
+    let events = audit_events(arg_harness.proxy.audit.path());
+    let event = events
+        .iter()
+        .find(|event| event["rule"] == "arg_constraints[mock/read_file#0]")
+        .expect("arg_constraints audit event");
+    assert_v2_common(event);
+    let raw = fs::read_to_string(arg_harness.proxy.audit.path()).unwrap();
+    assert!(
+        !raw.contains(sent_path),
+        "argument path leaked into audit.jsonl"
+    );
+
+    // Lockfile quarantine.
+    let lock_harness = harness_with_lockfile(
+        |_| {},
+        Lockfile {
+            version: 1,
+            ..Lockfile::default()
+        },
+    );
+    let response = call(&lock_harness.proxy, "echo", json!({})).await;
+    assert_eq!(response["error"]["code"], -32001);
+    let events = audit_events(lock_harness.proxy.audit.path());
+    let event = events
+        .iter()
+        .find(|event| event["rule"] == "lockfile:quarantine")
+        .expect("lockfile quarantine audit event");
+    assert_v2_common(event);
+
+    // Taint deny: rule index plus session labels, and allowed call has
+    // upstream_request_id/upstream_ms for comparison.
+    let taint_harness = harness(|config| {
+        config.servers.get_mut("mock").unwrap().labels = vec!["private".into(), "egress".into()];
+        config.taint.rules = vec![TaintRule {
+            when_tainted: vec!["private".into()],
+            on_target: vec!["egress".into()],
+            action: "deny".into(),
+            exempt_tools: Vec::new(),
+        }];
+    });
+    let allowed = call(&taint_harness.proxy, "echo", json!({})).await;
+    assert_eq!(allowed["result"]["content"][0]["text"], "ok");
+    let events = audit_events(taint_harness.proxy.audit.path());
+    let allowed_event = events
+        .iter()
+        .find(|event| event["outcome"] == "allowed" && event["action"] == "call")
+        .expect("allowed call audit event");
+    assert_v2_common(allowed_event);
+    assert!(allowed_event["upstream_request_id"].is_string());
+    assert!(allowed_event["upstream_ms"].is_number());
+    let response = call(&taint_harness.proxy, "echo", json!({})).await;
+    assert_eq!(response["error"]["code"], -32001);
+    let events = audit_events(taint_harness.proxy.audit.path());
+    let event = events
+        .iter()
+        .find(|event| event["rule"] == "taint[0]" && event["outcome"] == "denied")
+        .expect("taint deny audit event");
+    assert_v2_common(event);
+    let labels = event["session_labels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>();
+    assert!(labels.contains(&"private"), "{event}");
+    assert!(labels.contains(&"egress"), "{event}");
+
+    // Unknown method.
+    let unknown_harness = harness(|_| {});
+    let response = unknown_harness
+        .proxy
+        .handle(json!({"jsonrpc":"2.0","id":99,"method":"bogus/method"}))
+        .await;
+    assert_eq!(response[0]["error"]["code"], -32601);
+    let events = audit_events(unknown_harness.proxy.audit.path());
+    let event = events
+        .iter()
+        .find(|event| event["rule"] == "unknown_method")
+        .expect("unknown method audit event");
+    assert_eq!(event["outcome"], "denied");
+    assert_v2_common(event);
 }

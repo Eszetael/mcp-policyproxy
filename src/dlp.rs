@@ -26,6 +26,8 @@ pub struct ScanResult {
     /// Number of secret spans found, independent of `redact`.
     pub detections: usize,
     pub fingerprints: Vec<String>,
+    /// Unique detector names that matched (for audit `rule: dlp:block:<name>`).
+    pub detectors: Vec<String>,
     pub oversized: bool,
 }
 
@@ -64,13 +66,13 @@ impl Dlp {
             value: value.clone(),
             ..ScanResult::default()
         };
-        self.walk(
-            &mut out.value,
-            redact,
-            &mut out.redactions,
-            &mut out.detections,
-            &mut out.fingerprints,
-        );
+        let mut state = ScanState {
+            redactions: &mut out.redactions,
+            detections: &mut out.detections,
+            fingerprints: &mut out.fingerprints,
+            detectors: &mut out.detectors,
+        };
+        self.walk(&mut out.value, redact, &mut state);
         out
     }
 
@@ -135,22 +137,15 @@ impl Dlp {
         false
     }
 
-    fn walk(
-        &self,
-        value: &mut Value,
-        redact: bool,
-        redactions: &mut usize,
-        detections: &mut usize,
-        fingerprints: &mut Vec<String>,
-    ) {
+    fn walk(&self, value: &mut Value, redact: bool, state: &mut ScanState<'_>) {
         match value {
             Value::String(s) => {
                 let found = detect_all(s, &self.detectors);
-                self.record(found, s, redact, redactions, detections, fingerprints);
+                self.record(found, s, redact, state);
             }
             Value::Array(values) => {
                 for value in values {
-                    self.walk(value, redact, redactions, detections, fingerprints);
+                    self.walk(value, redact, state);
                 }
             }
             Value::Object(map) => {
@@ -158,12 +153,17 @@ impl Dlp {
                 // object keys must not bypass detection or redaction).
                 let original = std::mem::take(map);
                 for (key, mut value) in original {
-                    self.walk(&mut value, redact, redactions, detections, fingerprints);
+                    self.walk(&mut value, redact, state);
                     let found = detect_all(&key, &self.detectors);
                     let mut key_detections = 0;
                     let mut placeholder_count = 0;
                     for detection in &found {
-                        fingerprints.push(fingerprint(&self.key, &detection.secret));
+                        state
+                            .fingerprints
+                            .push(fingerprint(&self.key, &detection.secret));
+                        if !state.detectors.contains(&detection.detector) {
+                            state.detectors.push(detection.detector.clone());
+                        }
                         key_detections += 1;
                     }
                     let new_key = if redact && !found.is_empty() {
@@ -172,8 +172,8 @@ impl Dlp {
                     } else {
                         key.clone()
                     };
-                    *detections += key_detections;
-                    *redactions += placeholder_count;
+                    *state.detections += key_detections;
+                    *state.redactions += placeholder_count;
                     map.insert(new_key, value);
                 }
             }
@@ -186,23 +186,33 @@ impl Dlp {
         found: Vec<Detection>,
         original: &mut String,
         redact: bool,
-        redactions: &mut usize,
-        detections: &mut usize,
-        fingerprints: &mut Vec<String>,
+        state: &mut ScanState<'_>,
     ) {
         if found.is_empty() {
             return;
         }
-        *detections += found.len();
+        *state.detections += found.len();
         for detection in &found {
-            fingerprints.push(fingerprint(&self.key, &detection.secret));
+            state
+                .fingerprints
+                .push(fingerprint(&self.key, &detection.secret));
+            if !state.detectors.contains(&detection.detector) {
+                state.detectors.push(detection.detector.clone());
+            }
         }
         if redact {
             let replaced = redact_text(original, &found, &self.key);
-            *redactions += found.len();
+            *state.redactions += found.len();
             *original = replaced;
         }
     }
+}
+
+struct ScanState<'a> {
+    redactions: &'a mut usize,
+    detections: &'a mut usize,
+    fingerprints: &'a mut Vec<String>,
+    detectors: &'a mut Vec<String>,
 }
 
 /// Normalize a candidate: NFKC plus removal of zero-width/bidi controls and

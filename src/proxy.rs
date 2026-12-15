@@ -9,7 +9,7 @@ use crate::{
     upstream::UpstreamManager,
 };
 use serde_json::{Value, json};
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Instant};
 use tokio::sync::Mutex;
 
 pub struct Proxy {
@@ -24,6 +24,84 @@ pub struct Proxy {
     pub client_rpc: Option<Arc<crate::client::ClientRpc>>,
     compiled: policy::CompiledPolicy,
     surface_signatures: Mutex<HashMap<String, String>>,
+}
+
+struct AuditContext {
+    request_id: Option<String>,
+    started: Instant,
+}
+
+impl AuditContext {
+    fn new(id: &Value) -> Self {
+        Self {
+            request_id: crate::audit::hash_request_id(id),
+            started: Instant::now(),
+        }
+    }
+
+    fn duration_ms(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+}
+
+fn apply_audit_context(event: &mut AuditEvent, ctx: Option<&AuditContext>) {
+    if let Some(ctx) = ctx {
+        event.request_id = ctx.request_id.clone();
+        event.duration_ms = Some(ctx.duration_ms());
+    }
+}
+
+fn session_labels_snapshot(session: &Session) -> Vec<String> {
+    let mut labels = session.labels.iter().cloned().collect::<Vec<_>>();
+    if session.secret_seen && !labels.iter().any(|label| label == "secret_seen") {
+        labels.push("secret_seen".into());
+    }
+    labels.sort();
+    labels
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfirmationOutcome {
+    Approved,
+    Declined,
+    Cancelled,
+    Timeout,
+    Unsupported,
+}
+
+impl ConfirmationOutcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Approved => "approved",
+            Self::Declined => "declined",
+            Self::Cancelled => "cancelled",
+            Self::Timeout => "timeout",
+            Self::Unsupported => "unsupported",
+        }
+    }
+}
+
+struct DenialDetails<'a> {
+    rule: Option<&'a str>,
+    elicitation: Option<ConfirmationOutcome>,
+    session_labels: Vec<String>,
+}
+
+impl<'a> DenialDetails<'a> {
+    fn rule(rule: Option<&'a str>) -> Self {
+        Self {
+            rule,
+            elicitation: None,
+            session_labels: Vec::new(),
+        }
+    }
+}
+
+struct ConfirmationResult {
+    allowed: bool,
+    rule: Option<String>,
+    elicitation: Option<ConfirmationOutcome>,
+    session_labels: Vec<String>,
 }
 
 impl Proxy {
@@ -132,6 +210,7 @@ impl Proxy {
         };
         let id = protocol::id(&message);
         let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
+        let ctx = AuditContext::new(&id);
         if method == "initialize" {
             let supported = params.pointer("/capabilities/elicitation").is_some();
             self.session.lock().await.elicitation_supported = supported;
@@ -163,20 +242,47 @@ impl Proxy {
             )),
             "notifications/initialized" | "notifications/cancelled" => None,
             "ping" => Some(protocol::result_response(id, json!({}))),
-            "tools/list" => Some(protocol::result_response(id, self.list_tools(false).await)),
-            "tools/call" => Some(self.direct_call(id, &params).await),
-            "prompts/list" | "resources/list" | "resources/templates/list" => Some(
-                protocol::result_response(id, self.list_surface(method).await),
-            ),
-            "prompts/get" | "resources/read" => Some(self.read_surface(id, method, &params).await),
-            "sampling/createMessage" | "elicitation/create" | "roots/list" => Some(
-                protocol::error_response(id, -32601, "server-to-client request denied"),
-            ),
-            _ => Some(protocol::error_response(
+            "tools/list" => Some(protocol::result_response(
                 id,
-                -32601,
-                "unknown method denied",
+                self.list_tools(false, Some(&ctx)).await,
             )),
+            "tools/call" => Some(self.direct_call(id, &params, &ctx).await),
+            "prompts/list" | "resources/list" | "resources/templates/list" => Some(
+                protocol::result_response(id, self.list_surface(method, Some(&ctx)).await),
+            ),
+            "prompts/get" | "resources/read" => {
+                Some(self.read_surface(id, method, &params, &ctx).await)
+            }
+            "sampling/createMessage" | "elicitation/create" | "roots/list" => {
+                self.audit_denied(
+                    Some(&ctx),
+                    "method",
+                    None,
+                    Some(method),
+                    "server-to-client request denied",
+                    Some("server_to_client"),
+                );
+                Some(protocol::error_response(
+                    id,
+                    -32601,
+                    "server-to-client request denied",
+                ))
+            }
+            _ => {
+                self.audit_denied(
+                    Some(&ctx),
+                    "method",
+                    None,
+                    Some(method),
+                    "unknown method denied",
+                    Some("unknown_method"),
+                );
+                Some(protocol::error_response(
+                    id,
+                    -32601,
+                    "unknown method denied",
+                ))
+            }
         };
         if let Some(response) = response {
             outgoing.push(response);
@@ -191,21 +297,41 @@ impl Proxy {
         outgoing
     }
 
-    fn audit_denied(&self, action: &str, server: Option<&str>, tool: Option<&str>, detail: &str) {
-        let _ = self.audit.append(AuditEvent {
-            timestamp: 0,
-            action: action.into(),
-            server: server.map(str::to_owned),
-            tool: tool.map(str::to_owned),
-            outcome: "denied".into(),
-            redactions: 0,
-            context_saved_tokens: 0,
-            overhead_tokens: 0,
-            detail: Some(detail.into()),
-        });
+    fn audit_denied(
+        &self,
+        ctx: Option<&AuditContext>,
+        action: &str,
+        server: Option<&str>,
+        tool: Option<&str>,
+        detail: &str,
+        rule: Option<&str>,
+    ) {
+        self.audit_denied_with(ctx, action, server, tool, detail, DenialDetails::rule(rule));
     }
 
-    async fn list_tools(&self, internal: bool) -> Value {
+    fn audit_denied_with(
+        &self,
+        ctx: Option<&AuditContext>,
+        action: &str,
+        server: Option<&str>,
+        tool: Option<&str>,
+        detail: &str,
+        details: DenialDetails<'_>,
+    ) {
+        let mut event = AuditEvent::new(action, "denied");
+        event.server = server.map(str::to_owned);
+        event.tool = tool.map(str::to_owned);
+        event.detail = Some(detail.into());
+        event.rule = details.rule.map(str::to_owned);
+        event.elicitation = details
+            .elicitation
+            .map(|outcome| outcome.as_str().to_owned());
+        event.session_labels = details.session_labels;
+        apply_audit_context(&mut event, ctx);
+        let _ = self.audit.append(event);
+    }
+
+    async fn list_tools(&self, internal: bool, ctx: Option<&AuditContext>) -> Value {
         let mut tools: Vec<Value> = Vec::new();
         for (server, config) in &self.config.servers {
             let catalog = match self
@@ -222,10 +348,12 @@ impl Proxy {
             if !self.instructions_match(server).await {
                 tracing::warn!(server, "server quarantined by instructions lock mismatch");
                 self.audit_denied(
+                    ctx,
                     "quarantine",
                     Some(server),
                     None,
                     "instructions lock mismatch",
+                    Some("lockfile:quarantine"),
                 );
                 continue;
             }
@@ -234,16 +362,25 @@ impl Proxy {
                     continue;
                 };
                 if !protocol::valid_tool_name(name) {
-                    self.audit_denied("quarantine", Some(server), Some(name), "reserved tool name");
+                    self.audit_denied(
+                        ctx,
+                        "quarantine",
+                        Some(server),
+                        Some(name),
+                        "reserved tool name",
+                        Some("policy:reserved_tool_name"),
+                    );
                     continue;
                 }
                 let Ok(()) = self.lockfile.verify_tool(server, tool) else {
                     tracing::warn!(server, tool = name, "tool quarantined by lockfile");
                     self.audit_denied(
+                        ctx,
                         "quarantine",
                         Some(server),
                         Some(name),
                         "tool missing or changed in enforced lockfile",
+                        Some("lockfile:quarantine"),
                     );
                     continue;
                 };
@@ -329,17 +466,11 @@ impl Proxy {
             result.extend(meta_tools);
             let exposed = json!({"tools":result});
             if !internal {
-                let _ = self.audit.append(AuditEvent {
-                    timestamp: 0,
-                    action: "tools/list".into(),
-                    server: None,
-                    tool: None,
-                    outcome: "allowed".into(),
-                    redactions: 0,
-                    context_saved_tokens,
-                    overhead_tokens: meta_overhead,
-                    detail: None,
-                });
+                let mut event = AuditEvent::new("tools/list", "allowed");
+                event.context_saved_tokens = context_saved_tokens;
+                event.overhead_tokens = meta_overhead;
+                apply_audit_context(&mut event, ctx);
+                let _ = self.audit.append(event);
             }
             let _ = self.set_surface_signature("tools/list", &exposed).await;
             return exposed;
@@ -347,17 +478,9 @@ impl Proxy {
             json!({"tools":tools})
         };
         if !internal {
-            let _ = self.audit.append(AuditEvent {
-                timestamp: 0,
-                action: "tools/list".into(),
-                server: None,
-                tool: None,
-                outcome: "allowed".into(),
-                redactions: 0,
-                context_saved_tokens: 0,
-                overhead_tokens: 0,
-                detail: None,
-            });
+            let mut event = AuditEvent::new("tools/list", "allowed");
+            apply_audit_context(&mut event, ctx);
+            let _ = self.audit.append(event);
         }
         let _ = self.set_surface_signature("tools/list", &exposed).await;
         exposed
@@ -380,6 +503,7 @@ impl Proxy {
         config: &ServerConfig,
         method: &str,
         result_key: &str,
+        ctx: Option<&AuditContext>,
     ) -> Option<Vec<Value>> {
         let items = match self
             .upstreams
@@ -405,10 +529,12 @@ impl Proxy {
         {
             tracing::warn!(server, method, "metadata surface quarantined by lockfile");
             self.audit_denied(
+                ctx,
                 "quarantine",
                 Some(server),
                 None,
                 &format!("{method} surface changed"),
+                Some("lockfile:quarantine"),
             );
             return None;
         }
@@ -427,7 +553,7 @@ impl Proxy {
         self.surface_signatures.lock().await.get(surface).cloned()
     }
 
-    async fn list_surface(&self, method: &str) -> Value {
+    async fn list_surface(&self, method: &str, ctx: Option<&AuditContext>) -> Value {
         let (key, result_key) = match method {
             "prompts/list" => ("prompts/list", "prompts"),
             "resources/list" => ("resources/list", "resources"),
@@ -437,7 +563,7 @@ impl Proxy {
         let mut values = Vec::new();
         for (server, config) in &self.config.servers {
             let Some(items) = self
-                .verified_surface_items(server, config, method, result_key)
+                .verified_surface_items(server, config, method, result_key, ctx)
                 .await
             else {
                 continue;
@@ -459,6 +585,7 @@ impl Proxy {
         tool: &str,
         params: &Value,
         schema: Option<&Value>,
+        ctx: &AuditContext,
     ) -> Result<(Value, usize), Value> {
         let outbound = self
             .dlp
@@ -466,10 +593,12 @@ impl Proxy {
         if outbound.oversized {
             self.session.lock().await.secret_seen = true;
             self.audit_denied(
+                Some(ctx),
                 "call",
                 Some(server),
                 Some(tool),
                 "arguments exceed DLP scan limit",
+                Some("dlp:limit"),
             );
             return Err(protocol::error_response(
                 id.clone(),
@@ -480,11 +609,18 @@ impl Proxy {
         if self.config.dlp.outbound_mode == "block"
             && (outbound.detections > 0 || !outbound.fingerprints.is_empty())
         {
+            let detector = outbound
+                .detectors
+                .first()
+                .map(String::as_str)
+                .unwrap_or("unknown");
             self.audit_denied(
+                Some(ctx),
                 "call",
                 Some(server),
                 Some(tool),
                 "secret detected in outbound arguments",
+                Some(&format!("dlp:block:{detector}")),
             );
             return Err(protocol::error_response(
                 id.clone(),
@@ -502,10 +638,12 @@ impl Proxy {
         };
         if known_secret {
             self.audit_denied(
+                Some(ctx),
                 "call",
                 Some(server),
                 Some(tool),
                 "previously observed secret cannot be sent outbound",
+                Some("dlp:fingerprint"),
             );
             return Err(protocol::error_response(
                 id.clone(),
@@ -533,10 +671,12 @@ impl Proxy {
             schema,
         ) {
             self.audit_denied(
+                Some(ctx),
                 "call",
                 Some(server),
                 Some(tool),
                 "self-protect path reference denied",
+                Some("self_protect"),
             );
             return Err(protocol::error_response(
                 id.clone(),
@@ -544,21 +684,32 @@ impl Proxy {
                 "self-protect path reference denied",
             ));
         }
-        let denied = {
+        let (decision, labels_snapshot) = {
             let session = self.session.lock().await;
-            self.compiled.taint().should_deny(
+            let decision = self.compiled.taint().deny_decision(
                 &session,
                 &self.config.labels_for(server),
                 server,
                 tool,
-            )
+            );
+            let labels = session_labels_snapshot(&session);
+            (decision, labels)
         };
-        if denied {
-            self.audit_denied(
+        if let Some(decision) = decision {
+            let elicitation = decision
+                .confirm_unsupported
+                .then_some(ConfirmationOutcome::Unsupported);
+            self.audit_denied_with(
+                Some(ctx),
                 "call",
                 Some(server),
                 Some(tool),
                 "tool denied by taint policy",
+                DenialDetails {
+                    rule: Some(decision.rule.as_str()),
+                    elicitation,
+                    session_labels: labels_snapshot,
+                },
             );
             return Err(protocol::error_response(
                 id.clone(),
@@ -569,7 +720,13 @@ impl Proxy {
         Ok((final_params, outbound.redactions))
     }
 
-    async fn read_surface(&self, id: Value, method: &str, params: &Value) -> Value {
+    async fn read_surface(
+        &self,
+        id: Value,
+        method: &str,
+        params: &Value,
+        ctx: &AuditContext,
+    ) -> Value {
         let name_field = if method == "prompts/get" {
             "name"
         } else {
@@ -580,7 +737,7 @@ impl Proxy {
         };
         for (server, config) in &self.config.servers {
             let found = if method == "prompts/get" {
-                self.verified_surface_items(server, config, "prompts/list", "prompts")
+                self.verified_surface_items(server, config, "prompts/list", "prompts", Some(ctx))
                     .await
                     .is_some_and(|items| {
                         items
@@ -591,7 +748,13 @@ impl Proxy {
                 // A concrete URI may be served either by a listed resource or
                 // by one of the pinned resource templates.
                 let exact = self
-                    .verified_surface_items(server, config, "resources/list", "resources")
+                    .verified_surface_items(
+                        server,
+                        config,
+                        "resources/list",
+                        "resources",
+                        Some(ctx),
+                    )
                     .await
                     .is_some_and(|items| {
                         items
@@ -605,6 +768,7 @@ impl Proxy {
                             config,
                             "resources/templates/list",
                             "resourceTemplates",
+                            Some(ctx),
                         )
                         .await
                         .is_some_and(|items| {
@@ -624,51 +788,78 @@ impl Proxy {
             if method == "resources/read" && policy::is_file_uri(name) {
                 let Some(path) = policy::normalize_file_uri(name) else {
                     self.audit_denied(
+                        Some(ctx),
                         "read",
                         Some(server),
                         Some(method),
                         "invalid file resource URI",
+                        Some("resource_uri"),
                     );
                     return protocol::error_response(id, -32001, "invalid file resource URI");
                 };
-                if !self
+                let violation = self
                     .compiled
                     .server(server)
-                    .is_some_and(|compiled| compiled.resource_path_allowed(config, &path))
-                {
+                    .and_then(|compiled| compiled.resource_violation(config, server, &path));
+                if let Some(rule) = violation {
                     self.audit_denied(
+                        Some(ctx),
                         "read",
                         Some(server),
                         Some(method),
                         "resource denied by policy",
+                        Some(&rule),
                     );
                     return protocol::error_response(id, -32001, "resource denied by policy");
                 }
             }
             // prompts/get arguments and resources/read URIs are egress
             // channels too: run the same pre-call guard as tools/call.
-            let safe_params = match self.outbound_guard(&id, server, method, params, None).await {
+            let safe_params = match self
+                .outbound_guard(&id, server, method, params, None, ctx)
+                .await
+            {
                 Ok((safe, _redactions)) => safe,
                 Err(response) => return response,
             };
             // `action: confirm` applies to read egress channels too.
-            if !self.confirmation(server, method).await {
-                self.audit_denied(
+            let confirmation = self.confirmation(server, method).await;
+            if !confirmation.allowed {
+                let outcome = confirmation
+                    .elicitation
+                    .unwrap_or(ConfirmationOutcome::Declined);
+                self.audit_denied_with(
+                    Some(ctx),
                     "call",
                     Some(server),
                     Some(method),
                     "elicitation declined, cancelled, or timed out",
+                    DenialDetails {
+                        rule: confirmation.rule.as_deref(),
+                        elicitation: Some(outcome),
+                        session_labels: confirmation.session_labels,
+                    },
                 );
                 return protocol::error_response(id, -32001, "confirmation denied");
             }
-            let Ok(response) = self
+            let upstream_started = Instant::now();
+            let Ok((response, upstream_request_id)) = self
                 .upstreams
-                .call(server, config, method, safe_params, id.clone())
+                .call_with_upstream_id(server, config, method, safe_params, id.clone())
                 .await
             else {
-                self.audit_denied("call", Some(server), Some(method), "upstream unavailable");
+                self.audit_denied(
+                    Some(ctx),
+                    "call",
+                    Some(server),
+                    Some(method),
+                    "upstream unavailable",
+                    Some("upstream:unavailable"),
+                );
                 return protocol::error_response(id, -32001, "upstream unavailable");
             };
+            let upstream_ms =
+                u64::try_from(upstream_started.elapsed().as_millis()).unwrap_or(u64::MAX);
             let payload_key = if response.get("result").is_some() {
                 "result"
             } else {
@@ -693,10 +884,12 @@ impl Proxy {
             }
             if scan.oversized {
                 self.audit_denied(
+                    Some(ctx),
                     "call",
                     Some(server),
                     Some(method),
                     "upstream response exceeded DLP scan limit",
+                    Some("dlp:limit"),
                 );
                 return protocol::error_response(
                     id,
@@ -724,24 +917,28 @@ impl Proxy {
             } else {
                 Some(name.to_owned())
             };
-            let _ = self.audit.append(AuditEvent {
-                timestamp: 0,
-                action: "read".into(),
-                server: Some(server.into()),
-                tool: Some(method.into()),
-                outcome: if is_error { "error" } else { "allowed" }.into(),
-                redactions: scan.redactions,
-                context_saved_tokens: 0,
-                overhead_tokens: 0,
-                detail,
-            });
+            let mut event = AuditEvent::new("read", if is_error { "error" } else { "allowed" });
+            event.server = Some(server.into());
+            event.tool = Some(method.into());
+            event.redactions = scan.redactions;
+            event.detail = detail;
+            event.upstream_request_id = Some(upstream_request_id);
+            event.upstream_ms = Some(upstream_ms);
+            event.elicitation = confirmation
+                .elicitation
+                .map(|outcome| outcome.as_str().to_owned());
+            event.rule = confirmation.rule;
+            apply_audit_context(&mut event, Some(ctx));
+            let _ = self.audit.append(event);
             return response;
         }
         self.audit_denied(
+            Some(ctx),
             "call",
             None,
             Some(method),
             "surface item is unpinned or unavailable",
+            Some("surface:unavailable"),
         );
         protocol::error_response(id, -32001, "surface item is unpinned or unavailable")
     }
@@ -757,10 +954,12 @@ impl Proxy {
                 let method = protocol::method(&notification).unwrap_or("unknown");
                 tracing::warn!(server, method, "upstream-initiated request denied");
                 self.audit_denied(
+                    None,
                     "method",
                     Some(&server),
                     Some(method),
                     "server-to-client request denied",
+                    Some("server_to_client"),
                 );
                 self.upstreams
                     .deny_request(
@@ -780,7 +979,7 @@ impl Proxy {
                     let before = previous_surfaces.get("tools/list").cloned();
                     // Internal refresh: never audit `context_saved_tokens`
                     // again for a client-facing list the client did not make.
-                    let _ = self.list_tools(true).await;
+                    let _ = self.list_tools(true, None).await;
                     let after = self.surface_signature("tools/list").await;
                     if let Some(after) = after.clone() {
                         previous_surfaces.insert("tools/list".into(), after);
@@ -798,7 +997,7 @@ impl Proxy {
                         "resources/list"
                     };
                     let before = previous_surfaces.get(surface).cloned();
-                    let _ = self.list_surface(surface).await;
+                    let _ = self.list_surface(surface, None).await;
                     let after = self.surface_signature(surface).await;
                     if let Some(after) = after.clone() {
                         previous_surfaces.insert(surface.into(), after);
@@ -841,10 +1040,12 @@ impl Proxy {
                 "sampling/createMessage" | "elicitation/create" | "roots/list" => {
                     tracing::warn!(server, method, "server-to-client request denied");
                     self.audit_denied(
+                        None,
                         "method",
                         Some(&server),
                         Some(method),
                         "server-to-client request denied",
+                        Some("server_to_client"),
                     );
                 }
                 _ => tracing::warn!(server, method, "unknown upstream notification denied"),
@@ -853,7 +1054,7 @@ impl Proxy {
         forwarded
     }
 
-    async fn direct_call(&self, id: Value, params: &Value) -> Value {
+    async fn direct_call(&self, id: Value, params: &Value, ctx: &AuditContext) -> Value {
         let Some(name) = params.get("name").and_then(Value::as_str) else {
             return protocol::error_response(id, -32602, "invalid canonical tool name");
         };
@@ -867,25 +1068,32 @@ impl Proxy {
         // so reject them here too instead of silently serving a hidden API.
         if name.starts_with("policyproxy_") {
             if self.config.lazy_loading.mode == "off" {
-                self.audit_denied("call", None, Some(name), "lazy loading is disabled");
+                self.audit_denied(
+                    Some(ctx),
+                    "call",
+                    None,
+                    Some(name),
+                    "lazy loading is disabled",
+                    Some("policy:lazy_disabled"),
+                );
                 return protocol::error_response(id, -32602, "lazy loading is disabled");
             }
             if name == "policyproxy_find_tool" {
-                return self.find_tool_response(id, &arguments).await;
+                return self.find_tool_response(id, &arguments, ctx).await;
             }
             if name == "policyproxy_call_tool" {
-                return self.lazy_call(id, &arguments).await;
+                return self.lazy_call(id, &arguments, ctx).await;
             }
             return protocol::error_response(id, -32602, "unknown policyproxy_* tool");
         }
         let Some((server, tool)) = protocol::split_exposed_name(name) else {
             return protocol::error_response(id, -32602, "invalid canonical tool name");
         };
-        self.authorize_and_execute(id, server, tool, arguments)
+        self.authorize_and_execute(id, server, tool, arguments, ctx)
             .await
     }
 
-    async fn lazy_call(&self, id: Value, params: &Value) -> Value {
+    async fn lazy_call(&self, id: Value, params: &Value, ctx: &AuditContext) -> Value {
         let (Some(server), Some(tool)) = (
             params.get("server").and_then(Value::as_str),
             params.get("tool").and_then(Value::as_str),
@@ -898,10 +1106,12 @@ impl Proxy {
         // Fail closed on recursive/meta-tool calls through the lazy path.
         if tool.starts_with("policyproxy_") {
             self.audit_denied(
+                Some(ctx),
                 "call",
                 Some(server),
                 Some(tool),
                 "recursive policyproxy_* call denied",
+                Some("policy:recursive_call"),
             );
             return protocol::error_response(id, -32602, "recursive policyproxy_* call denied");
         }
@@ -913,6 +1123,7 @@ impl Proxy {
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({})),
+            ctx,
         )
         .await
     }
@@ -922,21 +1133,33 @@ impl Proxy {
     /// capability the rule already degrades to deny in `should_deny`; this
     /// helper returns false when the client is missing or does not explicitly
     /// approve (`action=accept` AND `content.approved=true`).
-    async fn confirmation(&self, server: &str, tool: &str) -> bool {
-        let should_confirm = {
+    async fn confirmation(&self, server: &str, tool: &str) -> ConfirmationResult {
+        let (rule, session_labels) = {
             let session = self.session.lock().await;
-            self.compiled.taint().should_confirm(
+            let rule = self.compiled.taint().confirm_rule(
                 &session,
                 &self.config.labels_for(server),
                 server,
                 tool,
-            )
+            );
+            let labels = session_labels_snapshot(&session);
+            (rule, labels)
         };
-        if !should_confirm {
-            return true;
-        }
+        let Some(rule) = rule else {
+            return ConfirmationResult {
+                allowed: true,
+                rule: None,
+                elicitation: None,
+                session_labels: Vec::new(),
+            };
+        };
         let Some(client) = &self.client_rpc else {
-            return false;
+            return ConfirmationResult {
+                allowed: false,
+                rule: Some(rule),
+                elicitation: Some(ConfirmationOutcome::Unsupported),
+                session_labels,
+            };
         };
         let result = client
             .request(
@@ -952,7 +1175,31 @@ impl Proxy {
                 std::time::Duration::from_millis(self.config.defaults.elicitation_timeout_ms),
             )
             .await;
-        is_approved(result.as_ref())
+        let (allowed, outcome) = if is_approved(result.as_ref()) {
+            (true, ConfirmationOutcome::Approved)
+        } else {
+            match result.as_ref() {
+                None => (false, ConfirmationOutcome::Timeout),
+                Some(response)
+                    if response.pointer("/error/message").and_then(Value::as_str)
+                        == Some("client cancelled request") =>
+                {
+                    (false, ConfirmationOutcome::Cancelled)
+                }
+                Some(response) => {
+                    match response.pointer("/result/action").and_then(Value::as_str) {
+                        Some("cancel") => (false, ConfirmationOutcome::Cancelled),
+                        _ => (false, ConfirmationOutcome::Declined),
+                    }
+                }
+            }
+        };
+        ConfirmationResult {
+            allowed,
+            rule: Some(rule),
+            elicitation: Some(outcome),
+            session_labels,
+        }
     }
 
     async fn authorize_and_execute(
@@ -961,9 +1208,17 @@ impl Proxy {
         server: &str,
         tool: &str,
         args: Value,
+        ctx: &AuditContext,
     ) -> Value {
         let Some(config) = self.config.servers.get(server) else {
-            self.audit_denied("call", Some(server), Some(tool), "unknown server denied");
+            self.audit_denied(
+                Some(ctx),
+                "call",
+                Some(server),
+                Some(tool),
+                "unknown server denied",
+                Some("policy:unknown_server"),
+            );
             return protocol::error_response(id, -32001, "unknown server denied");
         };
         let catalog = match self
@@ -976,10 +1231,12 @@ impl Proxy {
                 .find(|candidate| candidate.get("name").and_then(Value::as_str) == Some(tool)),
             Err(error) => {
                 self.audit_denied(
+                    Some(ctx),
                     "call",
                     Some(server),
                     Some(tool),
                     "upstream tool catalog unavailable",
+                    Some("upstream:unavailable"),
                 );
                 tracing::warn!(server, tool, error = %error, "tools/list failed before call");
                 return protocol::error_response(id, -32001, "upstream unavailable");
@@ -987,10 +1244,12 @@ impl Proxy {
         };
         if !self.instructions_match(server).await {
             self.audit_denied(
+                Some(ctx),
                 "call",
                 Some(server),
                 Some(tool),
                 "server instructions changed in enforced lockfile",
+                Some("lockfile:quarantine"),
             );
             return protocol::error_response(
                 id,
@@ -1004,10 +1263,12 @@ impl Proxy {
         let annotations_read_only = self.lockfile.tool_is_read_only(server, tool);
         if !lock_verified {
             self.audit_denied(
+                Some(ctx),
                 "call",
                 Some(server),
                 Some(tool),
                 "tool missing or changed in enforced lockfile",
+                Some("lockfile:quarantine"),
             );
             return protocol::error_response(
                 id,
@@ -1016,28 +1277,53 @@ impl Proxy {
             );
         }
         let Some(compiled) = self.compiled.server(server) else {
-            self.audit_denied("call", Some(server), Some(tool), "unknown server denied");
+            self.audit_denied(
+                Some(ctx),
+                "call",
+                Some(server),
+                Some(tool),
+                "unknown server denied",
+                Some("policy:unknown_server"),
+            );
             return protocol::error_response(id, -32001, "unknown server denied");
         };
         if !compiled.allowed(tool, annotations_read_only) {
-            self.audit_denied("call", Some(server), Some(tool), "tool denied by policy");
+            self.audit_denied(
+                Some(ctx),
+                "call",
+                Some(server),
+                Some(tool),
+                "tool denied by policy",
+                Some("policy:tool_denied"),
+            );
             return protocol::error_response(id, -32001, "tool denied by policy");
         }
-        let taint_denied = {
+        let (taint_decision, labels_snapshot) = {
             let session = self.session.lock().await;
-            self.compiled.taint().should_deny(
+            let decision = self.compiled.taint().deny_decision(
                 &session,
                 &self.config.labels_for(server),
                 server,
                 tool,
-            )
+            );
+            let labels = session_labels_snapshot(&session);
+            (decision, labels)
         };
-        if taint_denied {
-            self.audit_denied(
+        if let Some(decision) = taint_decision {
+            let elicitation = decision
+                .confirm_unsupported
+                .then_some(ConfirmationOutcome::Unsupported);
+            self.audit_denied_with(
+                Some(ctx),
                 "call",
                 Some(server),
                 Some(tool),
                 "tool denied by taint policy",
+                DenialDetails {
+                    rule: Some(decision.rule.as_str()),
+                    elicitation,
+                    session_labels: labels_snapshot,
+                },
             );
             return protocol::error_response(id, -32001, "tool denied by taint policy");
         }
@@ -1046,33 +1332,46 @@ impl Proxy {
         // the user with an elicitation dialog.
         let input_schema = catalog.as_ref().and_then(|tool| tool.get("inputSchema"));
         let (final_args, outbound_redactions) = match self
-            .outbound_guard(&id, server, tool, &args, input_schema)
+            .outbound_guard(&id, server, tool, &args, input_schema, ctx)
             .await
         {
             Ok((safe, redactions)) => (safe, redactions),
             Err(response) => return response,
         };
-        if !compiled.constraints_allow(config, tool, &final_args) {
+        if let Some(rule) = compiled.constraint_violation(config, server, tool, &final_args) {
             self.audit_denied(
+                Some(ctx),
                 "call",
                 Some(server),
                 Some(tool),
                 "arguments denied by constraint",
+                Some(&rule),
             );
             return protocol::error_response(id, -32001, "arguments denied by constraint");
         }
-        if !self.confirmation(server, tool).await {
-            self.audit_denied(
+        let confirmation = self.confirmation(server, tool).await;
+        if !confirmation.allowed {
+            let outcome = confirmation
+                .elicitation
+                .unwrap_or(ConfirmationOutcome::Declined);
+            self.audit_denied_with(
+                Some(ctx),
                 "call",
                 Some(server),
                 Some(tool),
                 "elicitation declined, cancelled, or timed out",
+                DenialDetails {
+                    rule: confirmation.rule.as_deref(),
+                    elicitation: Some(outcome),
+                    session_labels: confirmation.session_labels,
+                },
             );
             return protocol::error_response(id, -32001, "confirmation denied");
         }
+        let upstream_started = Instant::now();
         let result = self
             .upstreams
-            .call(
+            .call_with_upstream_id(
                 server,
                 config,
                 "tools/call",
@@ -1080,8 +1379,9 @@ impl Proxy {
                 id.clone(),
             )
             .await;
+        let upstream_ms = u64::try_from(upstream_started.elapsed().as_millis()).unwrap_or(u64::MAX);
         match result {
-            Ok(response) => {
+            Ok((response, upstream_request_id)) => {
                 let raw = response
                     .get("result")
                     .cloned()
@@ -1093,12 +1393,19 @@ impl Proxy {
                     let mut session = self.session.lock().await;
                     session.secret_seen = true;
                     session.add_labels(self.config.labels_for(server));
+                    let labels = session_labels_snapshot(&session);
                     drop(session);
-                    self.audit_denied(
+                    self.audit_denied_with(
+                        Some(ctx),
                         "call",
                         Some(server),
                         Some(tool),
                         "upstream response exceeded DLP scan limit",
+                        DenialDetails {
+                            rule: Some("dlp:limit"),
+                            elicitation: None,
+                            session_labels: labels,
+                        },
                     );
                     return protocol::error_response(
                         id,
@@ -1140,17 +1447,19 @@ impl Proxy {
                 } else {
                     None
                 };
-                let _ = self.audit.append(AuditEvent {
-                    timestamp: 0,
-                    action: "call".into(),
-                    server: Some(server.into()),
-                    tool: Some(tool.into()),
-                    outcome: if is_error { "error" } else { "allowed" }.into(),
-                    redactions: outbound_redactions + inbound.redactions,
-                    context_saved_tokens: 0,
-                    overhead_tokens: 0,
-                    detail,
-                });
+                let mut event = AuditEvent::new("call", if is_error { "error" } else { "allowed" });
+                event.server = Some(server.into());
+                event.tool = Some(tool.into());
+                event.redactions = outbound_redactions + inbound.redactions;
+                event.detail = detail;
+                event.upstream_request_id = Some(upstream_request_id);
+                event.upstream_ms = Some(upstream_ms);
+                event.elicitation = confirmation
+                    .elicitation
+                    .map(|outcome| outcome.as_str().to_owned());
+                event.rule = confirmation.rule;
+                apply_audit_context(&mut event, Some(ctx));
+                let _ = self.audit.append(event);
                 if is_error {
                     // Preserve the upstream JSON-RPC code and message instead
                     // of flattening every failure to -32000.
@@ -1162,7 +1471,14 @@ impl Proxy {
                 }
             }
             Err(error) => {
-                self.audit_denied("call", Some(server), Some(tool), "upstream failure");
+                self.audit_denied(
+                    Some(ctx),
+                    "call",
+                    Some(server),
+                    Some(tool),
+                    "upstream failure",
+                    Some("upstream:failure"),
+                );
                 tracing::warn!(server, error = %error, "upstream call failed");
                 protocol::error_response(id, -32001, "upstream unavailable")
             }
@@ -1230,21 +1546,14 @@ impl Proxy {
 
     /// Standard MCP `CallToolResult` wrapper for `policyproxy_find_tool`,
     /// including the honest token overhead measured from the real response.
-    async fn find_tool_response(&self, id: Value, params: &Value) -> Value {
+    async fn find_tool_response(&self, id: Value, params: &Value, ctx: &AuditContext) -> Value {
         let result = self.find_tool(params).await;
         let text = serde_json::to_string_pretty(&result).unwrap_or_default();
         let overhead_tokens = text.len() / 4;
-        let _ = self.audit.append(AuditEvent {
-            timestamp: 0,
-            action: "find_tool".into(),
-            server: None,
-            tool: None,
-            outcome: "allowed".into(),
-            redactions: 0,
-            context_saved_tokens: 0,
-            overhead_tokens,
-            detail: None,
-        });
+        let mut event = AuditEvent::new("find_tool", "allowed");
+        event.overhead_tokens = overhead_tokens;
+        apply_audit_context(&mut event, Some(ctx));
+        let _ = self.audit.append(event);
         protocol::result_response(
             id,
             json!({

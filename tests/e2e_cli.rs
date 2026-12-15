@@ -590,6 +590,60 @@ async fn wait_for_file(path: &Path, timeout: Duration) -> bool {
 }
 
 #[test]
+fn stats_reads_v1_fixture_and_reports_v2_durations_and_elicitations() {
+    let dir = tempfile::tempdir().unwrap();
+    let audit = dir.path().join("audit.jsonl");
+    fs::write(&audit, include_str!("fixtures/v0.1.0/audit-v1.jsonl")).unwrap();
+    let run = || {
+        let output = Command::new(binary())
+            .args(["stats", "--audit", audit.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let stdout = run();
+    // Common fields match v0.1.0 counts for the old audit.jsonl fixture.
+    assert!(stdout.contains("Total calls: 2"), "{stdout}");
+    assert!(stdout.contains("Blocked calls: 1"), "{stdout}");
+    assert!(stdout.contains("Secrets redacted: 2"), "{stdout}");
+    assert!(stdout.contains("Upfront Context Saved: 1000"), "{stdout}");
+    assert!(stdout.contains("Net Tokens Saved: 760"), "{stdout}");
+    assert!(stdout.contains("Elicitation approved: 0"), "{stdout}");
+
+    let mut mixed = fs::read_to_string(&audit).unwrap();
+    let v2 = [
+        json!({"schema":2,"timestamp":5,"ts_ms":5000,"action":"call","server":"postgres","tool":"query","outcome":"allowed","redactions":0,"context_saved_tokens":0,"overhead_tokens":0,"detail":null,"request_id":"a","upstream_request_id":"1","duration_ms":10,"upstream_ms":8,"elicitation":"approved","rule":"taint[0]","session_labels":["private"]}),
+        json!({"schema":2,"timestamp":6,"ts_ms":6000,"action":"call","server":"postgres","tool":"query","outcome":"allowed","redactions":0,"context_saved_tokens":0,"overhead_tokens":0,"detail":null,"request_id":"b","upstream_request_id":"2","duration_ms":30,"upstream_ms":25,"elicitation":null,"rule":null,"session_labels":[]}),
+        json!({"schema":2,"timestamp":7,"ts_ms":7000,"action":"call","server":"postgres","tool":"query","outcome":"denied","redactions":0,"context_saved_tokens":0,"overhead_tokens":0,"detail":"confirmation denied","request_id":"c","upstream_request_id":null,"duration_ms":20,"upstream_ms":null,"elicitation":"declined","rule":"taint[0]","session_labels":["private"]}),
+        json!({"schema":2,"timestamp":8,"ts_ms":8000,"action":"call","server":"other","tool":"x","outcome":"allowed","redactions":0,"context_saved_tokens":0,"overhead_tokens":0,"detail":null,"request_id":"d","upstream_request_id":"3","duration_ms":5,"upstream_ms":4,"elicitation":null,"rule":null,"session_labels":[]}),
+    ];
+    for event in v2 {
+        mixed.push_str(&serde_json::to_string(&event).unwrap());
+        mixed.push('\n');
+    }
+    fs::write(&audit, mixed).unwrap();
+    let stdout = run();
+    assert!(stdout.contains("Total calls: 6"), "{stdout}");
+    assert!(stdout.contains("Blocked calls: 2"), "{stdout}");
+    assert!(stdout.contains("Secrets redacted: 2"), "{stdout}");
+    assert!(stdout.contains("Net Tokens Saved: 760"), "{stdout}");
+    assert!(
+        stdout.contains("Duration postgres: p50=20ms p95=30ms (n=3)"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Duration other: p50=5ms p95=5ms (n=1)"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("Elicitation approved: 1"), "{stdout}");
+    assert!(stdout.contains("Elicitation declined: 1"), "{stdout}");
+    assert!(stdout.contains("Elicitation timeout: 0"), "{stdout}");
+    assert!(stdout.contains("Elicitation unsupported: 0"), "{stdout}");
+}
+
+#[test]
 fn version_reports_the_patch_release() {
     let output = Command::new(binary()).arg("--version").output().unwrap();
     assert!(output.status.success(), "{output:?}");

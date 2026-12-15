@@ -414,13 +414,23 @@ refresh cannot mask a crashing tool).
 ### Audit log
 
 Every enforcement decision is appended as one JSON object per line to
-`audit.jsonl` next to the policy file. Records include timestamp, action,
-server, tool, outcome, redaction count and lazy-loading token accounting, but
-no arguments or response bodies. Summarize it with:
+`audit.jsonl` next to the policy file. Records are written atomically as a
+complete line and include `schema: 2`, `timestamp`, `ts_ms`, action, server,
+tool, outcome, redaction count and lazy-loading token accounting. Audit v2
+adds a keyed-HMAC `request_id` (raw client ids are never stored),
+`upstream_request_id`, `duration_ms`/`upstream_ms`, the `elicitation` outcome
+(`approved`/`declined`/`cancelled`/`timeout`/`unsupported`), a stable `rule`
+identifier for refusals (for example `taint[0]`,
+`arg_constraints[postgres/query#0]`, `self_protect`, `lockfile:quarantine`,
+`dlp:block:aws`) and `session_labels` at taint decisions. Records never contain
+arguments or response bodies. Older `schema: 1` files remain readable.
+Summarize mixed files with:
 
 ```sh
 mcp-policyproxy stats --audit audit.jsonl
 ```
+
+`stats` also reports p50/p95 `duration_ms` per server and elicitation counters.
 
 ## Preview status and limitations
 

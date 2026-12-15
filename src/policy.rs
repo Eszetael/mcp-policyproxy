@@ -109,14 +109,26 @@ impl CompiledServerPolicy {
     }
 
     pub fn constraints_allow(&self, server: &ServerConfig, tool: &str, arguments: &Value) -> bool {
+        self.constraint_violation(server, "server", tool, arguments)
+            .is_none()
+    }
+
+    /// Return the stable audit rule id when an `arg_constraints` rule denies.
+    pub fn constraint_violation(
+        &self,
+        server: &ServerConfig,
+        server_id: &str,
+        tool: &str,
+        arguments: &Value,
+    ) -> Option<String> {
         if self.denied_all {
-            return false;
+            return Some("policy:fail_closed".into());
         }
-        for constraint in self
-            .arg_constraints
-            .iter()
-            .filter(|constraint| constraint.tool.eq_ignore_ascii_case(tool))
-        {
+        for (index, constraint) in self.arg_constraints.iter().enumerate() {
+            if !constraint.tool.eq_ignore_ascii_case(tool) {
+                continue;
+            }
+            let rule = || format!("arg_constraints[{server_id}/{tool}#{index}]");
             let Some(value) = arguments.pointer(&constraint.pointer) else {
                 continue;
             };
@@ -131,17 +143,17 @@ impl CompiledServerPolicy {
             if constraint_targets_path(&constraint.pointer, tool) && constraint_value_is_path(&text)
             {
                 if validate_path_argument(&text).is_err() {
-                    return false;
+                    return Some(rule());
                 }
                 let Ok(candidates) = constraint_path_candidates(&text, &constraint_bases(server))
                 else {
-                    return false;
+                    return Some(rule());
                 };
                 if candidates
                     .iter()
                     .any(|candidate| constraint_regex_matches(&constraint.deny_regex, candidate))
                 {
-                    return false;
+                    return Some(rule());
                 }
                 continue;
             }
@@ -149,18 +161,28 @@ impl CompiledServerPolicy {
                 .iter()
                 .any(|candidate| constraint.deny_regex.is_match(candidate))
             {
-                return false;
+                return Some(rule());
             }
         }
-        true
+        None
     }
 
     pub fn resource_path_allowed(&self, server: &ServerConfig, path: &str) -> bool {
+        self.resource_violation(server, "server", path).is_none()
+    }
+
+    /// Return the stable audit rule id when a file resource is denied.
+    pub fn resource_violation(
+        &self,
+        server: &ServerConfig,
+        server_id: &str,
+        path: &str,
+    ) -> Option<String> {
         if self.denied_all {
-            return false;
+            return Some("policy:fail_closed".into());
         }
         let Ok(path) = validate_path_argument(path) else {
-            return false;
+            return Some("resource_uri".into());
         };
         const READ_TOOLS: [&str; 7] = [
             "read",
@@ -175,20 +197,22 @@ impl CompiledServerPolicy {
             .iter()
             .any(|tool| self.deny_tools.iter().any(|matcher| matcher.is_match(tool)))
         {
-            return false;
+            return Some("policy:deny_tools".into());
         }
         let Ok(candidates) = constraint_path_candidates(&path, &constraint_bases(server)) else {
-            return false;
+            return Some("resource_uri".into());
         };
-        for constraint in &self.arg_constraints {
+        for (index, constraint) in self.arg_constraints.iter().enumerate() {
             if candidates
                 .iter()
                 .any(|candidate| constraint_regex_matches(&constraint.deny_regex, candidate))
             {
-                return false;
+                return Some(format!(
+                    "arg_constraints[{server_id}/resources/read#{index}]"
+                ));
             }
         }
-        true
+        None
     }
 
     pub fn taint_on_labels(&self, tool: &str, arguments: &Value) -> Vec<String> {

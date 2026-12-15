@@ -158,8 +158,27 @@ impl UpstreamManager {
         params: Value,
         id: Value,
     ) -> Result<Value, String> {
+        self.call_with_upstream_id(server, config, method, params, id)
+            .await
+            .map(|(response, _upstream_id)| response)
+    }
+
+    /// Like `call`, also returning the internal JSON-RPC id that was put on
+    /// the wire towards the upstream (for audit v2 `upstream_request_id`).
+    pub async fn call_with_upstream_id(
+        &self,
+        server: &str,
+        config: &ServerConfig,
+        method: &str,
+        params: Value,
+        id: Value,
+    ) -> Result<(Value, String), String> {
+        let upstream_id = self.internal_id();
         if config.transport == "http" {
-            return self.call_http(server, config, method, params, id).await;
+            let value = self
+                .call_http(server, config, method, params, id, upstream_id.clone())
+                .await?;
+            return Ok((value, upstream_id.to_string()));
         }
         if config.transport != "stdio" {
             return Err("unsupported upstream transport".into());
@@ -180,11 +199,13 @@ impl UpstreamManager {
         } else {
             self.list_timeout
         };
-        let outcome =
-            tokio::time::timeout(timeout, self.call_stdio(server, config, method, params, id))
-                .await;
+        let outcome = tokio::time::timeout(
+            timeout,
+            self.call_stdio(server, config, method, params, id, upstream_id.clone()),
+        )
+        .await;
         let result = match outcome {
-            Ok(Ok(value)) => Ok(value),
+            Ok(Ok(value)) => Ok((value, upstream_id.to_string())),
             Ok(Err(error)) => {
                 // A crashed or closed child must be evicted so the next call
                 // can respawn it instead of being permanently stuck.
@@ -280,6 +301,7 @@ impl UpstreamManager {
         method: &str,
         params: Value,
         id: Value,
+        internal_id: Value,
     ) -> Result<Value, String> {
         let connection = {
             let existing = self.stdio.lock().await.get(server).cloned();
@@ -304,7 +326,6 @@ impl UpstreamManager {
                 }
             }
         };
-        let internal_id = self.internal_id();
         let request =
             serde_json::json!({"jsonrpc":"2.0","id":internal_id,"method":method,"params":params});
         let mut process = connection.lock().await;
@@ -465,6 +486,7 @@ impl UpstreamManager {
         method: &str,
         params: Value,
         id: Value,
+        internal_id: Value,
     ) -> Result<Value, String> {
         let (permitted, half_open_probe) = {
             let mut breakers = self.http_breakers.lock().await;
@@ -478,7 +500,14 @@ impl UpstreamManager {
             return Err("HTTP circuit breaker is open".into());
         }
         let mut result = self
-            .call_http_inner(server, config, method, params.clone(), id.clone())
+            .call_http_inner(
+                server,
+                config,
+                method,
+                params.clone(),
+                id.clone(),
+                internal_id.clone(),
+            )
             .await;
         if result
             .as_ref()
@@ -493,7 +522,7 @@ impl UpstreamManager {
             );
             self.reset_http_session(server).await;
             result = self
-                .call_http_inner(server, config, method, params, id)
+                .call_http_inner(server, config, method, params, id, internal_id)
                 .await;
         }
         let mut breakers = self.http_breakers.lock().await;
@@ -528,6 +557,7 @@ impl UpstreamManager {
         method: &str,
         mut params: Value,
         id: Value,
+        internal_id: Value,
     ) -> Result<Value, String> {
         let transport = {
             let mut transports = self.http.lock().await;
@@ -641,7 +671,6 @@ impl UpstreamManager {
                 meta["protocolVersion"] = Value::String(crate::bridge::PROTOCOL_2026.into());
             }
         }
-        let internal_id = self.internal_id();
         let mut message =
             serde_json::json!({"jsonrpc":"2.0","id":internal_id,"method":method,"params":params});
         let mut extra_headers = reqwest::header::HeaderMap::new();

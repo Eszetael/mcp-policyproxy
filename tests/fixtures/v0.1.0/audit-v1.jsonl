@@ -1,0 +1,4 @@
+{"timestamp":1,"action":"tools/list","server":null,"tool":null,"outcome":"allowed","redactions":0,"context_saved_tokens":1000,"overhead_tokens":40,"detail":null}
+{"timestamp":2,"action":"find_tool","server":null,"tool":null,"outcome":"allowed","redactions":0,"context_saved_tokens":0,"overhead_tokens":200,"detail":null}
+{"timestamp":3,"action":"call","server":"s","tool":"t","outcome":"denied","redactions":0,"context_saved_tokens":0,"overhead_tokens":0,"detail":"blocked"}
+{"timestamp":4,"action":"call","server":"s","tool":"t","outcome":"allowed","redactions":2,"context_saved_tokens":0,"overhead_tokens":0,"detail":null}
