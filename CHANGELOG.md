@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Design ADR for concurrent request handling (`docs/adr/0001-concurrent-request-handling.md`),
+  covering the request dispatcher, pessimistic in-flight taint / `taint_barrier`,
+  upstream stdio/HTTP demultiplexing, cancellation, catalog locking and the
+  Phase 3 test plan.
 - Audit v2 (`schema: 2`, additive and backwards compatible): `ts_ms`,
   keyed-HMAC `request_id` (raw client ids are never logged),
   `upstream_request_id`, `duration_ms`, `upstream_ms`, `elicitation`

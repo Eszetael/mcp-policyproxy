@@ -572,6 +572,9 @@ with a separate elicitation timeout. The Criterion benchmark covers 1 KB, 16 KB,
 CI runs `fmt`, `clippy --all-targets -D warnings`, tests on Ubuntu, macOS and
 Windows (stable, plus the MSRV on Ubuntu), `cargo-deny` and a RustSec audit.
 
+Design decisions for concurrency are recorded in
+[`docs/adr/0001-concurrent-request-handling.md`](docs/adr/0001-concurrent-request-handling.md).
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
