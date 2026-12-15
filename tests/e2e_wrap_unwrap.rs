@@ -5,6 +5,24 @@ use std::{
     path::{Path, PathBuf},
 };
 
+fn without_windows_verbatim(path: &Path) -> String {
+    let text = path.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    {
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{rest}");
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return rest.to_owned();
+        }
+    }
+    text
+}
+
+fn canonical_current_exe() -> String {
+    without_windows_verbatim(&std::env::current_exe().unwrap().canonicalize().unwrap())
+}
+
 #[test]
 fn claude_projects_wrap_preserves_data_secrets_and_oauth() {
     let dir = tempfile::tempdir().unwrap();
@@ -41,7 +59,12 @@ fn claude_projects_wrap_preserves_data_secrets_and_oauth() {
 
     let result = wrap::wrap(&config, &policy, &env).unwrap();
     assert_eq!(result.skipped_oauth, vec!["project:/repo/one/oauth"]);
-    assert_eq!(result.warnings.len(), 1);
+    assert!(
+        result
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("unpinned npx/uvx"))
+    );
     assert!(result.policy_path.exists());
     let generated_text = fs::read_to_string(&result.policy_path).unwrap();
     assert!(!generated_text.contains("plaintext-secret"));
@@ -84,7 +107,7 @@ fn claude_projects_wrap_preserves_data_secrets_and_oauth() {
         .as_object()
         .unwrap();
     assert_eq!(one.len(), 2, "expected proxy + oauth, got {one:?}");
-    assert_eq!(one["mcp-policyproxy"]["command"], "mcp-policyproxy");
+    assert_eq!(one["mcp-policyproxy"]["command"], canonical_current_exe());
     assert!(one.get("local").is_none());
     assert!(one.get("remote").is_none());
     assert_eq!(one["oauth"]["url"], "https://oauth.example/mcp");
@@ -93,7 +116,7 @@ fn claude_projects_wrap_preserves_data_secrets_and_oauth() {
         .as_object()
         .unwrap();
     assert_eq!(two.len(), 1);
-    assert_eq!(two["mcp-policyproxy"]["command"], "mcp-policyproxy");
+    assert_eq!(two["mcp-policyproxy"]["command"], canonical_current_exe());
     assert!(wrap::wrap(&config, &policy, &env).is_err());
 
     let env_values: Value = serde_json::from_slice(&fs::read(&env).unwrap()).unwrap();
@@ -145,7 +168,7 @@ fn file_flag_wraps_projects_in_any_filename() {
     assert_eq!(wrapped["projects"]["/work"]["kept"][1], 2);
     assert_eq!(
         wrapped["projects"]["/work"]["mcpServers"]["mcp-policyproxy"]["command"],
-        "mcp-policyproxy"
+        canonical_current_exe()
     );
     wrap::unwrap(&config).unwrap();
     assert_eq!(fs::read(&config).unwrap(), original_bytes);
@@ -514,4 +537,149 @@ fn resolves_client_paths_for_supported_ides() {
             .unwrap()
             .ends_with(".config/Claude/claude_desktop_config.json")
     );
+}
+
+#[test]
+fn wrap_embeds_the_canonical_current_executable() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = dir.path().join("client.json");
+    let policy = dir.path().join("policy.yaml");
+    let env = dir.path().join("secrets.json");
+    let original = serde_json::json!({"mcpServers":{"local":{"command":"node"}}});
+    fs::write(&client, serde_json::to_vec(&original).unwrap()).unwrap();
+    wrap::wrap(&client, &policy, &env).unwrap();
+    let wrapped: Value = serde_json::from_slice(&fs::read(&client).unwrap()).unwrap();
+    let command = wrapped["mcpServers"]["mcp-policyproxy"]["command"]
+        .as_str()
+        .unwrap();
+    assert_eq!(command, canonical_current_exe());
+    assert!(
+        Path::new(command).is_absolute(),
+        "wrapped command must be absolute: {command}"
+    );
+    assert!(
+        !wrapped["mcpServers"]["mcp-policyproxy"]["command"]
+            .as_str()
+            .unwrap()
+            .is_empty()
+    );
+    wrap::unwrap(&client).unwrap();
+}
+
+#[test]
+fn wrap_command_override_is_respected_and_round_trips_windows_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = dir.path().join("client.json");
+    let policy = dir.path().join("policy.yaml");
+    let env = dir.path().join("secrets.json");
+    let original = serde_json::json!({"mcpServers":{"local":{"command":"node"}}});
+    fs::write(&client, serde_json::to_vec(&original).unwrap()).unwrap();
+
+    // Bare command keeps the legacy v0.1.0 behaviour.
+    let result = wrap::wrap_with_command(
+        &client,
+        &policy,
+        &env,
+        false,
+        "file-legacy",
+        Some("mcp-policyproxy"),
+    )
+    .unwrap();
+    let wrapped: Value = serde_json::from_slice(&fs::read(&client).unwrap()).unwrap();
+    assert_eq!(
+        wrapped["mcpServers"]["mcp-policyproxy"]["command"],
+        "mcp-policyproxy"
+    );
+    assert!(result.warnings.iter().all(|w| !w.contains("temporary")));
+    wrap::unwrap(&client).unwrap();
+
+    // Windows path with non-ASCII user name and spaces must serialize as valid
+    // JSON and survive parsing unchanged.
+    let windows_command = r"C:\Users\Łukasz Nowak\Program Files\mcp-policyproxy.exe";
+    wrap::wrap_with_command(
+        &client,
+        &policy,
+        &env,
+        false,
+        "file-win",
+        Some(windows_command),
+    )
+    .unwrap();
+    let bytes = fs::read(&client).unwrap();
+    let wrapped: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        wrapped["mcpServers"]["mcp-policyproxy"]["command"],
+        windows_command
+    );
+    let raw = String::from_utf8(bytes).unwrap();
+    assert!(
+        raw.contains(r"C:\\Users\\Łukasz Nowak\\Program Files\\mcp-policyproxy.exe"),
+        "backslashes must be JSON-escaped: {raw}"
+    );
+    wrap::unwrap(&client).unwrap();
+    let restored: Value = serde_json::from_slice(&fs::read(&client).unwrap()).unwrap();
+    assert_eq!(restored, original);
+}
+
+#[test]
+fn default_wrap_warns_for_debug_or_temporary_executables() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = dir.path().join("client.json");
+    let policy = dir.path().join("policy.yaml");
+    let env = dir.path().join("secrets.json");
+    fs::write(
+        &client,
+        serde_json::to_vec(&serde_json::json!({"mcpServers":{"local":{"command":"node"}}}))
+            .unwrap(),
+    )
+    .unwrap();
+    let result = wrap::wrap(&client, &policy, &env).unwrap();
+    let exe = canonical_current_exe();
+    let should_warn = exe.contains("target/debug")
+        || exe.contains("target\\debug")
+        || Path::new(&exe).starts_with(std::env::temp_dir());
+    if should_warn {
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("temporary") || warning.contains("target/debug")),
+            "expected development executable warning, got {:?}",
+            result.warnings
+        );
+    }
+}
+
+#[test]
+fn unwrap_accepts_a_v0_1_0_bare_command_fixture() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = dir.path().join("client.json");
+    let backup = dir.path().join("client.json.bak");
+    fs::write(
+        &client,
+        include_bytes!("fixtures/v0.1.0/wrapped-client.json"),
+    )
+    .unwrap();
+    fs::write(
+        &backup,
+        include_bytes!("fixtures/v0.1.0/wrapped-client.original.json"),
+    )
+    .unwrap();
+    // Legacy bare-command wrapped configs are still refused by wrap.
+    assert!(
+        wrap::wrap(
+            &client,
+            &dir.path().join("policy2.yaml"),
+            &dir.path().join("secrets2.json")
+        )
+        .is_err()
+    );
+    wrap::unwrap(&client).unwrap();
+    let restored: Value = serde_json::from_slice(&fs::read(&client).unwrap()).unwrap();
+    assert_eq!(
+        restored["mcpServers"],
+        serde_json::json!({"local":{"command":"node","args":["server.js"]}})
+    );
+    assert!(!backup.exists());
+    assert!(restored.get("__mcp_policyproxy_wrapped").is_none());
 }

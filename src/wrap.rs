@@ -20,7 +20,20 @@ pub struct WrapResult {
 }
 
 pub fn wrap(path: &Path, policy_path: &Path, env_path: &Path) -> Result<WrapResult, String> {
-    wrap_internal(path, policy_path, env_path, false, "file", false)
+    wrap_internal(path, policy_path, env_path, false, "file", false, None)
+}
+
+/// Library variant with explicit options and an optional `command` override
+/// (does not touch the per-user managed-state registry).
+pub fn wrap_with_command(
+    path: &Path,
+    policy_path: &Path,
+    env_path: &Path,
+    force: bool,
+    client: &str,
+    command: Option<&str>,
+) -> Result<WrapResult, String> {
+    wrap_internal(path, policy_path, env_path, force, client, false, command)
 }
 
 /// `client` is only used for metadata/default filenames; it never changes
@@ -34,7 +47,20 @@ pub fn wrap_with_options(
     force: bool,
     client: &str,
 ) -> Result<WrapResult, String> {
-    wrap_internal(path, policy_path, env_path, force, client, true)
+    wrap_internal(path, policy_path, env_path, force, client, true, None)
+}
+
+/// CLI variant with an optional `--command` override. `None` resolves the
+/// canonical path of the running executable.
+pub fn wrap_with_options_and_command(
+    path: &Path,
+    policy_path: &Path,
+    env_path: &Path,
+    force: bool,
+    client: &str,
+    command: Option<&str>,
+) -> Result<WrapResult, String> {
+    wrap_internal(path, policy_path, env_path, force, client, true, command)
 }
 
 fn wrap_internal(
@@ -44,9 +70,11 @@ fn wrap_internal(
     force: bool,
     client: &str,
     register: bool,
+    command: Option<&str>,
 ) -> Result<WrapResult, String> {
     let client_path = absolute_path(path)?;
     let client_source = client_path.to_string_lossy().into_owned();
+    let (command_value, command_warning) = resolve_wrap_command(command)?;
     let policy_path = absolute_path(policy_path)?;
     let (env_path, env_warning) = resolve_env_path(absolute_path(env_path)?);
     let bytes = fs::read(&client_path).map_err(|e| e.to_string())?;
@@ -93,6 +121,9 @@ fn wrap_internal(
     let mut env_values = Map::new();
     let mut skipped_oauth = Vec::new();
     let mut warnings = env_warning.into_iter().collect::<Vec<_>>();
+    if let Some(warning) = command_warning {
+        warnings.push(warning);
+    }
     let mut generated = Vec::new();
     let mut generated_locks = Vec::new();
     let mut rewritten_locations = Vec::new();
@@ -217,7 +248,7 @@ fn wrap_internal(
             replacements.insert(
                 "mcp-policyproxy".into(),
                 json!({
-                    "command":"mcp-policyproxy",
+                    "command":command_value,
                     "args":["run","--config",project_policy.to_string_lossy()],
                     "type":"stdio"
                 }),
@@ -643,6 +674,99 @@ pub fn client_label(file: &Path, cursor: bool, claude_code: bool, claude_desktop
     format!("file-{}", &digest[..8])
 }
 
+fn resolve_wrap_command(requested: Option<&str>) -> Result<(String, Option<String>), String> {
+    if let Some(command) = requested {
+        if command.trim().is_empty() {
+            return Err("--command must not be empty".into());
+        }
+        return Ok((command.to_owned(), None));
+    }
+    let raw = std::env::current_exe()
+        .map_err(|error| format!("cannot determine current executable: {error}"))?;
+    let exe = raw
+        .canonicalize()
+        .map(|path| strip_windows_verbatim(&path))
+        .unwrap_or(raw);
+    let warning = if development_executable(&exe) {
+        Some(format!(
+            "mcp-policyproxy executable {} is in a temporary or target/debug directory; install the binary and run `wrap` again for a stable absolute path",
+            exe.display()
+        ))
+    } else {
+        None
+    };
+    Ok((exe.to_string_lossy().into_owned(), warning))
+}
+
+/// Strip the verbatim prefix that `std::fs::canonicalize` adds on Windows
+/// (`\\?\C:\...` -> `C:\...`, `\\?\UNC\srv\share\...` -> `\\srv\share\...`).
+/// IDE launchers and the proxy's own self-protect path validator reject the
+/// verbatim form, so it must never be written into a client config.
+#[cfg(windows)]
+fn strip_windows_verbatim(path: &Path) -> PathBuf {
+    use std::path::{Component, Prefix};
+
+    let mut components = path.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return path.to_path_buf();
+    };
+    let mut result = match prefix.kind() {
+        Prefix::VerbatimDisk(drive) => PathBuf::from(format!("{}:\\", drive as char)),
+        Prefix::VerbatimUNC(server, share) => {
+            let mut unc = PathBuf::from(r"\\");
+            unc.push(server);
+            unc.push(share);
+            unc
+        }
+        _ => return path.to_path_buf(),
+    };
+    for component in components {
+        if matches!(component, Component::RootDir) {
+            continue;
+        }
+        result.push(component.as_os_str());
+    }
+    result
+}
+
+#[cfg(not(windows))]
+fn strip_windows_verbatim(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
+fn development_executable(path: &Path) -> bool {
+    let raw_temp = std::env::temp_dir();
+    let canonical_temp = raw_temp
+        .canonicalize()
+        .ok()
+        .map(|path| strip_windows_verbatim(&path));
+    let temp_dirs: Vec<&Path> = std::iter::once(raw_temp.as_path())
+        .chain(canonical_temp.as_deref())
+        .collect();
+    development_executable_with_temps(path, &temp_dirs)
+}
+
+fn development_executable_with_temps(path: &Path, temp_dirs: &[&Path]) -> bool {
+    let normalized = strip_windows_verbatim(path);
+    if temp_dirs.iter().any(|temp_dir| {
+        let temp_dir = strip_windows_verbatim(temp_dir);
+        !temp_dir.as_os_str().is_empty() && normalized.starts_with(&temp_dir)
+    }) {
+        return true;
+    }
+    let components = normalized
+        .components()
+        .filter_map(|component| component.as_os_str().to_str())
+        .map(str::to_ascii_lowercase)
+        .collect::<Vec<_>>();
+    components
+        .windows(2)
+        .any(|pair| pair[0] == "target" && pair[1] == "debug")
+        || components
+            .windows(3)
+            .any(|pair| pair[0] == "target" && pair[2] == "debug")
+}
+
 fn absolute_path(path: &Path) -> Result<PathBuf, String> {
     if path.is_absolute() {
         Ok(path.to_owned())
@@ -746,4 +870,68 @@ fn temp_sibling(path: &Path) -> PathBuf {
         .and_then(|value| value.to_str())
         .unwrap_or("file");
     path.with_file_name(format!("{name}.tmp"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn development_executable_detects_temp_and_target_debug_layouts() {
+        assert!(development_executable_with_temps(
+            Path::new("/tmp/build/mcp-policyproxy"),
+            &[Path::new("/tmp")]
+        ));
+        // A canonicalized macOS temp path (/private/var/...) must match the
+        // raw temp directory (/var/...) when both spellings are checked (the
+        // production helper adds `temp_dir().canonicalize()`).
+        assert!(development_executable_with_temps(
+            Path::new("/private/var/folders/ab/T/mcp-policyproxy"),
+            &[
+                Path::new("/var/folders/ab/T"),
+                Path::new("/private/var/folders/ab/T")
+            ]
+        ));
+        assert!(development_executable_with_temps(
+            Path::new("/home/user/target/debug/mcp-policyproxy"),
+            &[Path::new("/tmp")]
+        ));
+        assert!(development_executable_with_temps(
+            Path::new("/home/user/target/x86_64-unknown-linux-gnu/debug/mcp-policyproxy"),
+            &[Path::new("/tmp")]
+        ));
+        assert!(development_executable_with_temps(
+            Path::new("/home/user/TARGET/DEBUG/mcp-policyproxy"),
+            &[Path::new("/tmp")]
+        ));
+        assert!(!development_executable_with_temps(
+            Path::new("/home/user/.cargo/bin/mcp-policyproxy"),
+            &[Path::new("/tmp")]
+        ));
+        assert!(!development_executable_with_temps(
+            Path::new("/home/user/target/x86_64-unknown-linux-gnu/release/mcp-policyproxy"),
+            &[Path::new("/tmp")]
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_verbatim_prefix_is_stripped_for_disk_and_unc_paths() {
+        assert_eq!(
+            strip_windows_verbatim(Path::new(r"\\?\C:\Users\Łukasz\bin\mcp-policyproxy.exe")),
+            PathBuf::from(r"C:\Users\Łukasz\bin\mcp-policyproxy.exe")
+        );
+        assert_eq!(
+            strip_windows_verbatim(Path::new(r"\\?\UNC\server\share\bin\mcp-policyproxy.exe")),
+            PathBuf::from(r"\\server\share\bin\mcp-policyproxy.exe")
+        );
+        assert_eq!(
+            strip_windows_verbatim(Path::new(r"C:\Users\plain\bin\mcp-policyproxy.exe")),
+            PathBuf::from(r"C:\Users\plain\bin\mcp-policyproxy.exe")
+        );
+        assert!(development_executable_with_temps(
+            Path::new(r"\\?\C:\Users\me\AppData\Local\Temp\mcp-policyproxy.exe"),
+            &[Path::new(r"C:\Users\me\AppData\Local\Temp")]
+        ));
+    }
 }

@@ -15,6 +15,24 @@ fn binary() -> &'static str {
     env!("CARGO_BIN_EXE_mcp-policyproxy")
 }
 
+fn canonical_binary_for_config() -> String {
+    let text = Path::new(binary())
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    #[cfg(windows)]
+    {
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{rest}");
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return rest.to_owned();
+        }
+    }
+    text
+}
+
 fn policy_yaml() -> &'static str {
     r#"version: 1
 defaults:
@@ -159,7 +177,10 @@ fn wrap_unwrap_round_trip_emits_single_proxy_entry() {
     let wrapped: Value = serde_json::from_slice(&fs::read(&client).unwrap()).unwrap();
     let servers = wrapped["mcpServers"].as_object().unwrap();
     assert_eq!(servers.len(), 1, "expected one proxy entry: {servers:?}");
-    assert_eq!(servers["mcp-policyproxy"]["command"], "mcp-policyproxy");
+    assert_eq!(
+        servers["mcp-policyproxy"]["command"],
+        canonical_binary_for_config()
+    );
     let generated: Value =
         serde_json::from_slice(&fs::read(dir.path().join("policy.yaml")).unwrap()).unwrap();
     assert_eq!(generated["servers"].as_object().unwrap().len(), 2);
@@ -566,4 +587,43 @@ async fn wait_for_file(path: &Path, timeout: Duration) -> bool {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     false
+}
+
+#[test]
+fn wrap_command_flag_overrides_the_binary_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = dir.path().join("client.json");
+    let original = serde_json::json!({"mcpServers":{"alpha":{"command":"node"}}});
+    fs::write(&client, serde_json::to_vec(&original).unwrap()).unwrap();
+    let output = Command::new(binary())
+        .args([
+            "wrap",
+            "--file",
+            client.to_str().unwrap(),
+            "--command",
+            "mcp-policyproxy",
+            "--policy",
+            "policy.yaml",
+            "--env-file",
+            "secrets.json",
+        ])
+        .env("MCP_POLICYPROXY_STATE_DIR", dir.path().join("state"))
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "wrap failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let wrapped: Value = serde_json::from_slice(&fs::read(&client).unwrap()).unwrap();
+    assert_eq!(
+        wrapped["mcpServers"]["mcp-policyproxy"]["command"],
+        "mcp-policyproxy"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&client.display().to_string()),
+        "wrap should report the selected config: {stderr}"
+    );
 }

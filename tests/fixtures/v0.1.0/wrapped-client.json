@@ -1,0 +1,20 @@
+{
+  "__mcp_policyproxy_integrity": "6c6422daf66fff78a096d75fc3a90bac747897c117a4d3287bb24a72a8362dfd",
+  "__mcp_policyproxy_surface": [
+    [
+      "mcpServers"
+    ]
+  ],
+  "__mcp_policyproxy_wrapped": true,
+  "mcpServers": {
+    "mcp-policyproxy": {
+      "args": [
+        "run",
+        "--config",
+        "policy.yaml"
+      ],
+      "command": "mcp-policyproxy",
+      "type": "stdio"
+    }
+  }
+}

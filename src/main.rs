@@ -59,6 +59,12 @@ enum Command {
         /// client config.
         #[arg(long)]
         force: bool,
+        /// Override the proxy command written to the wrapped config.
+        /// `mcp-policyproxy` keeps the legacy bare-name behaviour; any other
+        /// value is written verbatim (defaults to the canonical path of this
+        /// executable).
+        #[arg(long)]
+        command: Option<String>,
     },
     /// Restore a previously wrapped IDE JSON config (alias for `wrap --unwrap`).
     Unwrap {
@@ -123,6 +129,7 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
             env_file,
             unwrap: do_unwrap,
             force,
+            command,
         } => {
             let file = wrap::resolve_client_path(file, cursor, claude_code, claude_desktop)?;
             if do_unwrap {
@@ -131,9 +138,17 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
                 let client = wrap::client_label(&file, cursor, claude_code, claude_desktop);
                 let policy = policy.unwrap_or_else(|| wrap::default_policy_path(&client));
                 let env_file = env_file.unwrap_or_else(|| wrap::default_env_path(&client, &file));
-                let result = wrap::wrap_with_options(&file, &policy, &env_file, force, &client)?;
+                let result = wrap::wrap_with_options_and_command(
+                    &file,
+                    &policy,
+                    &env_file,
+                    force,
+                    &client,
+                    command.as_deref(),
+                )?;
                 eprintln!(
-                    "wrote policy to {}; secrets to {}",
+                    "wrapped {}; wrote policy to {}; secrets to {}",
+                    file.display(),
                     result.policy_path.display(),
                     result.env_file.display()
                 );
