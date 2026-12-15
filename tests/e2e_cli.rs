@@ -590,6 +590,14 @@ async fn wait_for_file(path: &Path, timeout: Duration) -> bool {
 }
 
 #[test]
+fn version_reports_the_patch_release() {
+    let output = Command::new(binary()).arg("--version").output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("0.1.1"), "unexpected version: {stdout}");
+}
+
+#[test]
 fn wrap_command_flag_overrides_the_binary_path() {
     let dir = tempfile::tempdir().unwrap();
     let client = dir.path().join("client.json");

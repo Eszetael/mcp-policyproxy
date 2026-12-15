@@ -55,16 +55,16 @@ then unpack:
 ```sh
 # Linux/macOS: replace the archive name with your target
 sha256sum -c SHA256SUMS --ignore-missing
-tar -xzf mcp-policyproxy-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
+tar -xzf mcp-policyproxy-v0.1.1-x86_64-unknown-linux-gnu.tar.gz
 install -m 0755 mcp-policyproxy ~/.local/bin/
 ```
 
 On Windows, compare the hash in PowerShell before extracting:
 
 ```powershell
-Get-FileHash .\mcp-policyproxy-v0.1.0-x86_64-pc-windows-msvc.zip -Algorithm SHA256
+Get-FileHash .\mcp-policyproxy-v0.1.1-x86_64-pc-windows-msvc.zip -Algorithm SHA256
 # compare with the matching line in SHA256SUMS, then
-Expand-Archive .\mcp-policyproxy-v0.1.0-x86_64-pc-windows-msvc.zip .
+Expand-Archive .\mcp-policyproxy-v0.1.1-x86_64-pc-windows-msvc.zip .
 ```
 
 Available targets: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
@@ -424,7 +424,7 @@ mcp-policyproxy stats --audit audit.jsonl
 
 ## Preview status and limitations
 
-**Version 0.1.0 is a preview.** It is suitable for evaluation and for
+**Version 0.1.1 is a preview.** It is suitable for evaluation and for
 defense-in-depth around MCP servers, but it has not been hardened as a security
 boundary. `self_protect` (the protected policy/secrets/client-config tripwire)
 and path-shaped `arg_constraints` are **best-effort, string-level checks**: they

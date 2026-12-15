@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+No unreleased changes.
+
+## [0.1.1] - 2026-12-15
+
 ### Added
 
 - `wrap --command <path>` overrides the proxy command written to the client
@@ -221,5 +225,6 @@ First public release.
   policy denials, DLP blocks and taint violations deny the call instead of
   forwarding it.
 
-[Unreleased]: https://github.com/Eszetael/mcp-policyproxy/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/Eszetael/mcp-policyproxy/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/Eszetael/mcp-policyproxy/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/Eszetael/mcp-policyproxy/releases/tag/v0.1.0

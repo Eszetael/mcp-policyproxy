@@ -1,6 +1,6 @@
 [package]
 name = "mcp-policyproxy"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
@@ -9,7 +9,6 @@ keywords = ["mcp", "proxy", "security", "policy", "dlp"]
 categories = ["command-line-utilities", "network-programming", "security"]
 readme = "README.md"
 repository = "https://github.com/Eszetael/mcp-policyproxy"
-homepage = "https://github.com/Eszetael/mcp-policyproxy"
 documentation = "https://docs.rs/mcp-policyproxy"
 exclude = [
     ".swarm/**",
